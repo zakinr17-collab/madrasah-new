@@ -2002,7 +2002,9 @@ function renderAssessmentModule(container, activeSubTab = 'jadwal', examId = nul
                     `;
                 } else {
                     const currentEvent = displayExams.find(e => e.id === appState.assessmentEventId);
-                    const eventExamsList = displayExams.filter(ex => ex.eventId === appState.assessmentEventId && ex.recordType !== 'EVENT');
+                    const eventExamsList = displayExams
+                        .filter(ex => ex.eventId === appState.assessmentEventId && ex.recordType !== 'EVENT')
+                        .sort(compareEventExamsBySchedule);
                     
                     return `
                     <div class="space-y-6">
@@ -3999,6 +4001,34 @@ function deleteExam(id) {
             showToast(err?.message || 'Gagal menghapus jadwal ujian.', 'error');
         }
     });
+}
+
+// EVENT_EXAM_ORDER_V1: urutkan jadwal dalam satu event berdasarkan waktu
+// pelaksanaan (tanggal + jam mulai), bukan kapan dibuat — yang paling
+// dekat di atas, yang sudah lewat di bawah (yang baru lewat paling atas
+// di kelompok bawah). Jadwal tanpa tanggal dianggap aktif dan ditaruh
+// setelah yang bertanggal di kelompok atas. Seri waktu yang sama kembali
+// ke urutan pembuatan (terbaru dulu), seperti sebelumnya.
+function compareEventExamsBySchedule(a, b) {
+    const infoA = getExamScheduleInfo(a);
+    const infoB = getExamScheduleInfo(b);
+    const aExpired = infoA.status === 'expired';
+    const bExpired = infoB.status === 'expired';
+    if (aExpired !== bExpired) return aExpired ? 1 : -1;
+    const aStart = infoA.startDate ? infoA.startDate.getTime() : null;
+    const bStart = infoB.startDate ? infoB.startDate.getTime() : null;
+    if (aStart === null && bStart === null) return compareEventExamsByCreation(a, b);
+    if (aStart === null) return 1;
+    if (bStart === null) return -1;
+    if (aStart !== bStart) return aExpired ? (bStart - aStart) : (aStart - bStart);
+    return compareEventExamsByCreation(a, b);
+}
+
+function compareEventExamsByCreation(a, b) {
+    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    if (tA && tB && tA !== tB) return tB - tA;
+    return (appState.exams.indexOf(b) - appState.exams.indexOf(a));
 }
 
 function getExamScheduleInfo(ex) {
