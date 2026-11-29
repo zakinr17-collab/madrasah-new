@@ -7928,7 +7928,10 @@ async function cleanupMonitoringOrphanSessions(dryRun) {
 
 function monitoringPickerExamOptionsHTML(exams, classId) {
     const selectedId = String(appState.activeMonitoringExamId || '');
-    let list = (exams || []).filter(ex => ex && ex.recordType !== 'EVENT' && evaluasiExamMatchesClass(ex, classId || ''));
+    // MONITORING_FILTER_ACTIVE_ONLY_V1: dropdown Jadwal hanya menampilkan
+    // jadwal yang sedang aktif (jendela waktunya sedang buka) — yang belum
+    // mulai dan yang sudah lewat tidak tampil.
+    let list = (exams || []).filter(ex => ex && ex.recordType !== 'EVENT' && evaluasiExamMatchesClass(ex, classId || '') && getExamScheduleInfo(ex).status === 'open');
     // Pilihan aktif tidak boleh hilang dari dropdown (mis. render ulang otomatis).
     if (selectedId && !list.some(ex => String(ex.id) === selectedId)) {
         const cur = (exams || []).find(ex => ex && String(ex.id) === selectedId);
