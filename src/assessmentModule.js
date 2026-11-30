@@ -5790,12 +5790,11 @@ async function startStudentExam(examId) {
                         }
 
                         // Check broadcast and personal messages
-                        const oldMessages = JSON.parse(localStorage.getItem('madrasah_exam_messages')) || {};
                         if (!appState.examMessages) appState.examMessages = {};
 
                         if (data.messageBroadcast) {
                             const bKey = 'broadcast_' + ex.id;
-                            if (data.messageBroadcast !== oldMessages[bKey]) {
+                            if (shouldShowExamMessage(bKey, data.messageBroadcast)) {
                                 appState.examMessages[bKey] = data.messageBroadcast;
                                 safeSetStorage('madrasah_exam_messages', appState.examMessages);
                                 showExamMessageModal('Pengumuman Ujian', data.messageBroadcast, ex.id, st.id, true);
@@ -5803,7 +5802,7 @@ async function startStudentExam(examId) {
                         }
                         if (data.messagePersonal) {
                             const pKey = st.id + '_' + ex.id;
-                            if (data.messagePersonal !== oldMessages[pKey]) {
+                            if (shouldShowExamMessage(pKey, data.messagePersonal)) {
                                 appState.examMessages[pKey] = data.messagePersonal;
                                 safeSetStorage('madrasah_exam_messages', appState.examMessages);
                                 showExamMessageModal('Pesan dari Pengawas', data.messagePersonal, ex.id, st.id, false);
@@ -7340,8 +7339,36 @@ function sendBroadcastExamMessage(e, examId) {
     showToast('Pesan broadcast berhasil dikirim ke semua siswa!', 'success');
 }
 
+// CBT_EXAM_MESSAGE_ACK_V1: penanda pesan yang sudah dibaca di perangkat
+// siswa — dipakai penjaga heartbeat agar pesan yang sama tidak ditampilkan
+// ulang. Pesan pribadi juga dihapus dari server lewat /api/exam/message/ack
+// (syncExamStateToServer menolak peran siswa, jadi tidak bisa lewat situ).
+function rememberDismissedExamMessage(key, text) {
+    try {
+        const dismissed = JSON.parse(localStorage.getItem('madrasah_exam_messages_dismissed') || '{}');
+        dismissed[key] = text;
+        safeSetStorage('madrasah_exam_messages_dismissed', dismissed);
+    } catch (e) {}
+}
+
+function isDismissedExamMessage(key, text) {
+    try {
+        const dismissed = JSON.parse(localStorage.getItem('madrasah_exam_messages_dismissed') || '{}');
+        return Boolean(text) && dismissed[key] === text;
+    } catch (e) { return false; }
+}
+
+function shouldShowExamMessage(key, text) {
+    if (!text) return false;
+    const oldMessages = JSON.parse(localStorage.getItem('madrasah_exam_messages') || '{}');
+    if (oldMessages[key] === text) return false;
+    return !isDismissedExamMessage(key, text);
+}
+
 function dismissStudentExamMessage(examId, studentId, isBroadcast) {
     if (!appState.examMessages) appState.examMessages = {};
+    const key = isBroadcast ? 'broadcast_' + examId : studentId + '_' + examId;
+    const dismissedText = appState.examMessages[key] || (isBroadcast ? null : appState.examMessages[examId + '_' + studentId]);
     if (isBroadcast) {
         delete appState.examMessages['broadcast_' + examId];
     } else {
@@ -7351,7 +7378,14 @@ function dismissStudentExamMessage(examId, studentId, isBroadcast) {
         }
     }
     safeSetStorage('madrasah_exam_messages', appState.examMessages);
-    syncExamStateToServer({ messages: appState.examMessages, replaceMessages: true });
+    if (dismissedText) rememberDismissedExamMessage(key, dismissedText);
+    if (!isBroadcast && examId) {
+        fetch('/api/exam/message/ack', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ examId })
+        }).catch(() => null);
+    }
     
     const overlay = document.getElementById('exam-message-overlay');
     if (overlay) overlay.remove();

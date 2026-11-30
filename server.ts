@@ -14218,6 +14218,33 @@ app.post("/api/lkpd/message/ack", requireAuth, requireRole(['student', 'siswa', 
   return res.json({ success: true });
 });
 
+// CBT_EXAM_MESSAGE_ACK_V1: siswa menandai pesan ujian sudah dibaca.
+// Sebelumnya tombol "Mengerti" hanya menghapus pesan di HP siswa, sementara
+// server terus mengirimnya di tiap heartbeat (~15 detik) sehingga modal
+// muncul lagi dan lagi. Ack ini menghapus kunci pesan pribadi dari server;
+// broadcast tidak dihapus di sini karena kuncinya dipakai semua siswa
+// (siswa menandai broadcast yang sudah dibaca di perangkatnya sendiri).
+app.post("/api/exam/message/ack", requireAuth, requireRole(['student', 'siswa', 'class_leader', 'ketua_kelas']), async (req: any, res) => {
+  const authUser = (req as any).user || getAuthUser(req);
+  const examId = String(req.body?.examId || '').trim();
+  if (!examId) return res.status(400).json({ success: false, message: "examId required" });
+  const sId = resolveStudentId(req, authUser);
+  if (!sId) return res.status(400).json({ success: false, message: "Identitas siswa tidak ditemukan" });
+  const candidates = Array.from(new Set([
+    examStateKey(req, sId, examId),
+    examStateKey(req, examId, sId),
+    legacyExamStateKey(sId, examId),
+    legacyExamStateKey(examId, sId),
+  ]));
+  if (candidates.some((candidate) => Object.prototype.hasOwnProperty.call(examMessages || {}, candidate))) {
+    const nextMessages = { ...(examMessages || {}) };
+    for (const candidate of candidates) delete nextMessages[candidate];
+    examMessages = nextMessages;
+    await saveData('examMessages', nextMessages, true);
+  }
+  return res.json({ success: true });
+});
+
 // Exam Monitoring State API (Locked strictly to teachers, proctors, and admins)
 app.get("/api/exam-monitoring-state", requireAuth, requireRole(['teacher', 'guru', 'admin', 'bos', 'superadmin']), (req: any, res) => {
   pruneStaleLivecamFrames();
