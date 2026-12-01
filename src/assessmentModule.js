@@ -3141,7 +3141,7 @@ function renderAssessmentModule(container, activeSubTab = 'jadwal', examId = nul
                                             <i class="fa-solid fa-file-pdf"></i><span>Cetak PDF</span>
                                         </button>
                                         <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 bg-white/70 border border-slate-200 rounded-xl px-2.5 py-2 cursor-pointer select-none" title="Tambahkan kolom Keterangan: jumlah keluar tab saat ujian">
-                                            <input type="checkbox" id="evx-ket-toggle" class="w-3.5 h-3.5 text-teal-600 rounded cursor-pointer"/>
+                                            <input type="checkbox" id="evx-ket-toggle" class="w-3.5 h-3.5 text-teal-600 rounded cursor-pointer" ${evaluasiKetColumnStored() ? 'checked' : ''} onchange="evaluasiSaveKetColumn(this.checked)"/>
                                             <span>Ket. keluar tab</span>
                                         </label>
                                         <!-- Cetak Nilai Excel -->
@@ -10395,6 +10395,141 @@ function updatePrintSetting(key, val) {
     }
 }
 
+// EVAL_KET_TAB_SERVER_V1: jumlah keluar tab dibaca dari server, bukan dari
+// memori lokal browser guru. Urutan sumber: cache refresh (live fetch
+// /api/exams/:examId/monitor) -> ringkasan Evaluasi (poll 30 detik) ->
+// peta Monitoring lokal (SSE/snapshot) -> localStorage. Export & cetak
+// sebelumnya hanya membaca peta lokal, yang di halaman Evaluasi selalu
+// kosong sehingga kolom Keterangan tidak pernah terisi walau dicentang.
+function evaluasiTabCountForStudent(examId, studentId) {
+    const exId = String(examId || '');
+    const sId = String(studentId || '');
+    if (!exId || !sId) return 0;
+    const asNum = (v) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+    };
+    const cache = (typeof appState !== 'undefined' && appState) ? appState.evaluasiTabCountsCache : null;
+    if (cache && String(cache.examId) === exId && cache.byStudent &&
+        (Date.now() - Number(cache.fetchedAt || 0)) < 60000) {
+        const n = asNum(cache.byStudent[sId]);
+        if (n !== null) return n;
+    }
+    const summary = (typeof appState !== 'undefined' && appState) ? appState.evaluasiMonitorSummary : null;
+    if (summary && String(summary.examId) === exId && summary.studentsById) {
+        const row = summary.studentsById[sId];
+        if (row) {
+            const n = asNum(row.tabSwitches);
+            if (n !== null) return n;
+        }
+    }
+    const local = (typeof appState !== 'undefined' && appState) ? (appState.studentTabSwitches || {}) : {};
+    const k1 = sId + '_' + exId;
+    const k2 = exId + '_' + sId;
+    let n = asNum(local[k1]);
+    if (n !== null) return n;
+    n = asNum(local[k2]);
+    if (n !== null) return n;
+    try {
+        const stored = JSON.parse(localStorage.getItem('madrasah_student_tab_switches') || '{}') || {};
+        n = asNum(stored[k1]);
+        if (n !== null) return n;
+        n = asNum(stored[k2]);
+        if (n !== null) return n;
+    } catch (e) {}
+    return 0;
+}
+
+function evaluasiKetText(count) {
+    const n = Number(count) || 0;
+    return n > 0 ? (n + 'x keluar tab') : '';
+}
+
+// EVAL_KET_TAB_SERVER_V1: centang di salah satu checkbox sudah cukup.
+// Sebelumnya export membaca getElementById('evx-ket-toggle') ||
+// getElementById('evx-ket-toggle-2') sehingga checkbox di modal pratinjau
+// diabaikan selama checkbox header Evaluasi ada di DOM. Pilihan juga
+// disimpan supaya tidak hilang setiap kali halaman di-render ulang.
+function evaluasiIncludeKetColumn() {
+    try {
+        const a = document.getElementById('evx-ket-toggle');
+        const b = document.getElementById('evx-ket-toggle-2');
+        if ((a && a.checked) || (b && b.checked)) return true;
+        return localStorage.getItem('madrasah_evx_ket_tab') === '1';
+    } catch (e) {
+        return false;
+    }
+}
+
+function evaluasiSaveKetColumn(enabled) {
+    try {
+        localStorage.setItem('madrasah_evx_ket_tab', enabled ? '1' : '0');
+    } catch (e) {}
+}
+
+function evaluasiKetColumnStored() {
+    try {
+        return localStorage.getItem('madrasah_evx_ket_tab') === '1';
+    } catch (e) {
+        return false;
+    }
+}
+
+// EVAL_KET_TAB_SERVER_V1: tarik angka keluar tab terbaru dari server
+// (endpoint monitor yang sama dengan poll Evaluasi). Dipanggil sebelum
+// export/cetak supaya angkanya segar walau ringkasan belum ada. Gagal
+// (offline/timeout) = diam-diam pakai ringkasan/peta lokal.
+async function evaluasiRefreshTabCounts(examId) {
+    const exId = String(examId || '');
+    if (!exId || typeof fetch !== 'function') return false;
+    const cache = (typeof appState !== 'undefined' && appState) ? appState.evaluasiTabCountsCache : null;
+    if (cache && String(cache.examId) === exId && (Date.now() - Number(cache.fetchedAt || 0)) < 60000) return true;
+    const summary = (typeof appState !== 'undefined' && appState) ? appState.evaluasiMonitorSummary : null;
+    if (summary && String(summary.examId) === exId && summary.studentsById &&
+        (Date.now() - Number(summary.fetchedAt || 0)) < 60000) return true;
+    let timer = null;
+    try {
+        const timeoutP = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 8000); });
+        const res = await Promise.race([
+            fetch(`/api/exams/${encodeURIComponent(exId)}/monitor`, { cache: 'no-store' }),
+            timeoutP
+        ]);
+        if (timer) clearTimeout(timer);
+        if (!res || !res.ok) return false;
+        const data = await res.json().catch(() => null);
+        if (!data || !data.success || !Array.isArray(data.students)) return false;
+        const byStudent = {};
+        data.students.forEach((row) => {
+            if (!row || row.studentId === undefined || row.studentId === null) return;
+            const n = Number(row.tabSwitches);
+            if (Number.isFinite(n)) byStudent[String(row.studentId)] = n;
+        });
+        if (typeof appState !== 'undefined' && appState) {
+            appState.evaluasiTabCountsCache = { examId: exId, fetchedAt: Date.now(), byStudent };
+        }
+        return true;
+    } catch (e) {
+        if (timer) clearTimeout(timer);
+        return false;
+    }
+}
+
+// EVAL_KET_TAB_SERVER_V1: gambar ulang pratinjau cetak saat checkbox
+// "Ket. keluar tab" di modal diubah, supaya kolom Keterangan langsung
+// terlihat sebelum Download PDF diklik. Juga samakan centang header.
+function refreshPrintPreviewKet() {
+    const modalCb = document.getElementById('evx-ket-toggle-2');
+    const headCb = document.getElementById('evx-ket-toggle');
+    if (modalCb && headCb) headCb.checked = modalCb.checked;
+    if (modalCb) evaluasiSaveKetColumn(modalCb.checked);
+    const newContent = generateReportHTML();
+    window.__currentPrintPayload = newContent;
+    const rawContainer = document.getElementById('raw-print-payload');
+    if (rawContainer) {
+        rawContainer.innerHTML = newContent;
+    }
+}
+
 function generateReportHTML() {
     const type = window.__activePrintType;
     const params = window.__activePrintParams;
@@ -10431,6 +10566,7 @@ function generateReportHTML() {
 
     if (type === 'nilai') {
         const evalCols = evaluasiScoreColumns(ex);
+        const includeKet = evaluasiIncludeKetColumn();
         const clsStudents = appState.students.filter(st => String(st.classId) === String(classId));
         const grades = JSON.parse(localStorage.getItem('madrasah_student_exam_grades')) || {};
         const completedMap = appState.completedExams || JSON.parse(localStorage.getItem('madrasah_completed_exams') || '{}') || {};
@@ -10456,6 +10592,7 @@ function generateReportHTML() {
             const pgVal = gradeObj.pgScore !== undefined ? gradeObj.pgScore : '-';
             const essayVal = gradeObj.isGraded ? gradeObj.essayScore : (gradeObj.pgScore !== undefined ? 'Belum Dikoreksi' : '-');
             const finalVal = gradeObj.finalScore !== null && gradeObj.finalScore !== undefined ? gradeObj.finalScore : '-';
+            const ketText = includeKet ? evaluasiKetText(evaluasiTabCountForStudent(examId, st.id)) : '';
             
             return `
                 <tr style="border-bottom: 1px solid #e5e7eb;">
@@ -10465,6 +10602,7 @@ function generateReportHTML() {
                     ${evalCols.showPg ? `<td style="border: 1px solid #d1d5db; padding: 10px; text-align: center; color: #374151;">${pgVal !== '-' ? pgVal + '%' : '-'}</td>` : ''}
                     ${evalCols.showEssay ? `<td style="border: 1px solid #d1d5db; padding: 10px; text-align: center; color: #374151;">${essayVal !== '-' && gradeObj.isGraded ? essayVal + '%' : essayVal}</td>` : ''}
                     <td style="border: 1px solid #d1d5db; padding: 10px; text-align: center; font-weight: bold; color: ${isFF ? '#d97706' : '#047857'}; background-color: ${isFF ? 'rgba(254, 243, 199, 0.4)' : 'rgba(236, 253, 245, 0.4)'};">${finalVal}</td>
+                    ${includeKet ? `<td style="border: 1px solid #d1d5db; padding: 10px; text-align: center; color: #b91c1c; font-weight: 600;">${ketText}</td>` : ''}
                 </tr>
             `;
         }).join('');
@@ -10498,6 +10636,7 @@ function generateReportHTML() {
                             ${evalCols.showPg ? `<th style="border: 1px solid #d1d5db; padding: 10px; text-align: center; width: 96px; color: #374151;">Nilai PG (${evalCols.weightPg}%)</th>` : ''}
                             ${evalCols.showEssay ? `<th style="border: 1px solid #d1d5db; padding: 10px; text-align: center; width: 112px; color: #374151;">Nilai Esay (${evalCols.weightEssay}%)</th>` : ''}
                             <th style="border: 1px solid #d1d5db; padding: 10px; text-align: center; width: 96px; background-color: #ecfdf5; color: #047857;">Nilai Akhir</th>
+                            ${includeKet ? `<th style="border: 1px solid #d1d5db; padding: 10px; text-align: center; width: 128px; color: #374151;">Keterangan</th>` : ''}
                         </tr>
                     </thead>
                     <tbody>
@@ -10623,6 +10762,8 @@ function generateReportHTML() {
             const nilaiAkhir = (studentGr && studentGr.finalScore !== null && studentGr.finalScore !== undefined) ? studentGr.finalScore
                 : (review && review.grade && review.grade.finalScore !== null && review.grade.finalScore !== undefined) ? review.grade.finalScore
                 : (review ? ((review.pgScore !== undefined) ? review.pgScore : 'Proses') : 'Proses');
+            // EVAL_KET_TAB_SERVER_V1: keterangan keluar tab di lembar jawaban.
+            const ketTabJawaban = evaluasiIncludeKetColumn() ? evaluasiKetText(evaluasiTabCountForStudent(examId, st.id)) : null;
 
             printableHTML += `
                 <div class="${idx > 0 ? 'page-break mt-12' : ''}" style="color: #1f2937; font-family: 'Plus Jakarta Sans', sans-serif; margin-bottom: 48px;">
@@ -10639,6 +10780,7 @@ function generateReportHTML() {
                             <p style="margin: 0 0 4px 0;"><strong>Ujian CBT:</strong> ${assessmentEscapeHtml(ex.title)}</p>
                             <p style="margin: 0 0 4px 0;"><strong>Mata Pelajaran:</strong> ${ex.subject}</p>
                             <p style="margin: 0;"><strong>Nilai Akhir:</strong> <span style="font-weight: bold; color: #047857; background-color: #ecfdf5; padding: 2px 8px; border-radius: 4px; border: 1px solid #a7f3d0;">${nilaiAkhir}</span></p>
+                            ${ketTabJawaban !== null ? `<p style="margin: 4px 0 0 0;"><strong>Keluar Tab:</strong> ${ketTabJawaban || '-'}</p>` : ''}
                         </div>
                     </div>
 
@@ -10681,7 +10823,7 @@ function openDownloadPreviewModal() {
                     </div>
                     <div class="flex items-center space-x-2">
                         <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 bg-white border border-slate-200 rounded-xl px-2.5 py-2 cursor-pointer select-none" title="Tambahkan kolom Keterangan: jumlah keluar tab saat ujian">
-                            <input type="checkbox" id="evx-ket-toggle-2" class="w-3.5 h-3.5 text-teal-600 rounded cursor-pointer"/>
+                            <input type="checkbox" id="evx-ket-toggle-2" class="w-3.5 h-3.5 text-teal-600 rounded cursor-pointer" ${evaluasiIncludeKetColumn() ? 'checked' : ''} onchange="evaluasiSaveKetColumn(this.checked); refreshPrintPreviewKet();"/>
                             <span>Ket. keluar tab</span>
                         </label>
                         <button type="button" onclick="exportNilaiExcelEvaluasi()" class="px-3.5 py-2 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-md transition cursor-pointer">
@@ -10785,6 +10927,10 @@ function printHTML(content) {
 }
 
 function triggerDirectPrint() {
+    // EVAL_KET_TAB_SERVER_V1: gambar ulang saat tombol diklik supaya
+    // centang "Ket. keluar tab" yang diubah setelah modal dibuka ikut tercetak.
+    const fresh = generateReportHTML();
+    if (fresh) window.__currentPrintPayload = fresh;
     const content = window.__currentPrintPayload;
     if (!content) return;
 
@@ -10854,7 +11000,6 @@ function cetakNilaiEvaluasi() {
 
     window.__activePrintType = 'nilai';
     window.__activePrintParams = { classId, examId };
-
     // Automatic assigned teacher search
     const teacher = (appState.teachers || []).find(t => {
         const tMapels = Array.isArray(t.mapel) ? t.mapel : (t.mapel ? [t.mapel] : []);
@@ -10873,7 +11018,11 @@ function cetakNilaiEvaluasi() {
         footerTeacherNip: defaultTeacherNip
     };
 
-    openDownloadPreviewModal();
+    // EVAL_KET_TAB_SERVER_V1: tarik angka keluar tab terbaru sebelum modal
+    // pratinjau dibuka, supaya kolom Keterangan langsung terisi.
+    evaluasiRefreshTabCounts(examId).finally(() => {
+        openDownloadPreviewModal();
+    });
 }
 
 async function cetakJawabanEvaluasi() {
@@ -10900,6 +11049,8 @@ async function cetakJawabanEvaluasi() {
         console.error('[Cetak Jawaban] Gagal sinkron review:', error);
         showToast('Gagal mengambil jawaban dari server: ' + (error.message || error) + '. Menggunakan data lokal.', 'warning');
     }
+    // EVAL_KET_TAB_SERVER_V1: angka keluar tab terbaru untuk keterangan di lembar jawaban.
+    await evaluasiRefreshTabCounts(examId);
     window.__printIncludeExplanation = includeExplanation;
 
     window.__activePrintType = 'jawaban';
@@ -11138,7 +11289,7 @@ window.cetakKartuUjian = cetakKartuUjian;
 
 
 
-function exportNilaiExcelEvaluasi() {
+async function exportNilaiExcelEvaluasi() {
     const classId = appState.evaluasiSelectedClassId;
     const examId = appState.evaluasiSelectedExamId;
     const cls = (appState.classes || []).find(c => String(c.id) === String(classId));
@@ -11147,6 +11298,11 @@ function exportNilaiExcelEvaluasi() {
         showToast('Pilih Kelas dan Jadwal Ujian terlebih dahulu.', 'warning');
         return;
     }
+
+    // EVAL_KET_TAB_SERVER_V1: tarik angka keluar tab terbaru dari server
+    // sebelum membangun baris, supaya kolom Keterangan terisi walau guru
+    // tidak pernah membuka Monitoring untuk ujian ini.
+    await evaluasiRefreshTabCounts(examId);
 
     const evalCols = evaluasiScoreColumns(ex);
 
@@ -11157,6 +11313,7 @@ function exportNilaiExcelEvaluasi() {
     const activeSessions = appState.activeExamSessions || JSON.parse(localStorage.getItem('madrasah_active_exam_sessions') || '{}') || {};
     const storedAnswers = appState.studentExamAnswers || JSON.parse(localStorage.getItem('madrasah_student_exam_answers') || '{}') || {};
 
+    const includeKet = evaluasiIncludeKetColumn();
     const data = clsStudents.map((st, idx) => {
         const k1 = st.id + '_' + examId;
         const k2 = String(st.id) + '_' + String(examId);
@@ -11176,8 +11333,6 @@ function exportNilaiExcelEvaluasi() {
         const essayVal = gradeObj.isGraded ? gradeObj.essayScore : (gradeObj.pgScore !== undefined ? 'Belum Koreksi' : '-');
         const finalVal = gradeObj.finalScore !== null && gradeObj.finalScore !== undefined ? gradeObj.finalScore : '-';
 
-        const ketToggle = document.getElementById('evx-ket-toggle') || document.getElementById('evx-ket-toggle-2');
-        const includeKet = ketToggle && ketToggle.checked;
         const row = {
             'No': idx + 1,
             'NIS': st.nis || '-',
@@ -11190,9 +11345,9 @@ function exportNilaiExcelEvaluasi() {
             'Nilai Akhir': finalVal
         };
         if (includeKet) {
-            const tabMap = appState.studentTabSwitches || JSON.parse(localStorage.getItem('madrasah_student_tab_switches') || '{}') || {};
-            const tabCount = Number(tabMap[k1] || tabMap[k2] || 0) || 0;
-            row['Keterangan'] = tabCount > 0 ? (tabCount + 'x keluar tab') : '';
+            // EVAL_KET_TAB_SERVER_V1: angka dari server (cache/ringkasan),
+            // bukan dari peta lokal browser guru yang di Evaluasi kosong.
+            row['Keterangan'] = evaluasiKetText(evaluasiTabCountForStudent(examId, st.id));
         }
         return row;
     });
