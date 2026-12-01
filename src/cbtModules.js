@@ -3464,6 +3464,48 @@ function stripMathDelimitersForSingleExpression(value) {
         .trim();
 }
 
+// OMML_TEXT_SPACES_V1: kata & satuan di dalam blok rumus dibungkus \text{}
+// supaya spasinya tidak hilang saat dirender KaTeX. Di Word, spasi di dalam
+// equation tampil normal; di mode math KaTeX spasi diabaikan, jadi kalimat
+// utuh di dalam satu equation ("Diketahui f(x)=2x+3 dan g(x)=x-5. Nilai
+// (f+g)(x)") tampil menempel semua, dan satuan ("44 cm", "616 cm^2",
+// "km/jam") tampil miring menempel ke angka. Nama fungsi (sin/cos/log/...)
+// jadi perintah \sin dkk dan nama huruf Yunani (pi/theta/...) jadi \pi dkk.
+// Variabel (1 huruf, produk 2 huruf seperti ax/xy) tidak disentuh.
+function latexTextifyWords(latex) {
+    if (!latex || typeof latex !== 'string') return latex;
+    const FUNCS = { sin: 1, cos: 1, tan: 1, sec: 1, csc: 1, cot: 1, arcsin: 1, arccos: 1, arctan: 1, sinh: 1, cosh: 1, tanh: 1, log: 1, ln: 1, lim: 1, exp: 1, min: 1, max: 1, det: 1, gcd: 1, lcm: 1, deg: 1, arg: 1, dim: 1, ker: 1, sup: 1, inf: 1, limsup: 1, liminf: 1 };
+    const GREEK = { pi: '\\pi', theta: '\\theta', alpha: '\\alpha', beta: '\\beta', gamma: '\\gamma', delta: '\\delta', epsilon: '\\epsilon', lambda: '\\lambda', mu: '\\mu', sigma: '\\sigma', omega: '\\omega', phi: '\\phi', rho: '\\rho', tau: '\\tau' };
+    const ENVS = { matrix: 1, bmatrix: 1, pmatrix: 1, vmatrix: 1, Vmatrix: 1, cases: 1, array: 1, aligned: 1, align: 1, gathered: 1, split: 1, smallmatrix: 1, subarray: 1, eqnarray: 1 };
+    const WORDS = new Set(('cm mm km kg mg ml ha rp cc di ke dan jam rad ton rim set dus tak ini itu ada apa dua tiga empat lima enam tujuh delapan sembilan sepuluh atau jika maka dengan adalah untuk dari pada yang tidak nilai diketahui tentukan hitunglah bentuk sederhana hasil jumlah selisih luas keliling volume panjang lebar tinggi sudut sisi alas jari harga total banyak kecepatan jarak waktu fungsi himpunan anggota disebut merupakan bilangan pecahan campuran biasa genap ganjil bulat negatif positif lingkaran daerah dibatasi oleh busur tersebut dinamakan tali memiliki sebuah setiap tepat antara dalam luar atas bawah kiri kanan sama lebih kurang besar kecil ditanyakan sederhanakan carilah sebutkan jelaskan perhatikan gambar tabel berikut pertama kedua ketiga terakhir awal akhir semula sekarang hari minggu bulan tahun perbandingan skala peta bangun datar ruang segitiga persegi segiempat trapesium jajargenjang belah ketupat layang prisma limas tabung kerucut bola kubus balok diagonal titik garis bidang pusat diameter tembereng juring apotema sektor minor mayor refleks lancip tumpul siku lurus sejajar tegak miring kemiringan gradien persamaan pertidaksamaan variabel konstanta koefisien suku faktor akar pangkat eksponen logaritma trigonometri sinus kosinus tangen peluang kejadian sampel frekuensi rata median modus kuartil desil persentil simpangan varians data diagram distribusi kumulatif relatif mutlak lawan kebalikan identitas invers komposisi relasi domain kodomain range asal kawan petakan pasangan berurutan koordinat kartesius sumbu absis ordinat kuadran translasi refleksi rotasi dilatasi transformasi bayangan vektor matriks determinan transpose ordo elemen baris kolom turunan integral diferensial naik turun maksimum minimum ekstrem stasioner belok cekung cembung asimtot kontinu diskontinu barisan deret aritmetika geometri rasio beda tengah sisipan konvergen divergen hingga parsial sigma notasi induksi matematika pernyataan pembuktian teorema definisi aksioma postulat hipotesis kesimpulan premis argumen logika proposisi konjungsi disjungsi implikasi biimplikasi negasi tautologi kontradiksi kuantor universal eksistensial semesta kosong bagian kuasa gabungan irisan komplemen setangkup injektif surjektif bijektif onto konstan linear kuadrat kubik polinomial rasional irasional real kompleks imajiner murni sekawan modulus polar natural basis pokok bagi kali tambah produk sisa pembagi dibagi pengali kelipatan persekutuan terbesar terkecil prima komposit cacah asli desimal persen permil proporsi senilai berbalik denah tempuh konsentrasi larutan zat pelarut terlarut massa kepadatan berat gaya tekanan usaha energi daya suhu kalor pemuaian listrik arus tegangan hambatan rangkaian seri paralel kapasitor induktor resistor baterai lampu saklar kawat penghantar isolator konduktor semikonduktor liter meter sentimeter milimeter kilometer kilogram gram detik menit derajat radian hektar kuintal lusin kodi gross ekor lembar batang butir biji pasang kotak karung botol gelas piring sendok rupiah orang siswa buah').split(' '));
+    const classify = (tok) => {
+        const low = tok.toLowerCase();
+        if (ENVS[tok]) return tok;
+        if (FUNCS[low]) return '\\' + low;
+        if (GREEK[low]) return GREEK[low];
+        if (WORDS.has(low)) return '\\text{' + tok + '}';
+        // Kata panjang bervokal hampir pasti kata biasa, bukan produk variabel.
+        if (tok.length >= 5 && /[aiueo]/i.test(tok)) return '\\text{' + tok + '}';
+        return tok;
+    };
+    // Proses hanya di luar rentang \text{...}/\mathrm{...}/dst yang sudah ada.
+    const parts = latex.split(/(\\(?:text|mathrm|operatorname|textbf|textit)\{[^{}]*\})/g);
+    let out = parts.map((part, i) => {
+        if (i % 2 === 1) return part;
+        return part.replace(/(?<![\\a-zA-Z])([A-Za-z]+)/g, (m, tok) => classify(tok));
+    }).join('');
+    // Lepas grup yang isinya hanya satu \text: {\text{cm}} -> \text{cm}.
+    // JANGAN lepas bila grup itu argumen perintah (\frac{\text{cm}}{2})
+    // atau pangkat/indeks (^{\text{cm}}) — kurungnya dibutuhkan KaTeX.
+    out = out.replace(/(?<![a-zA-Z\^_])\{\\text\{([^{}]*)\}\}/g, '\\text{$1}');
+    // Pindahkan spasi di sekitar \text ke dalam \text (spasi mode math
+    // diabaikan KaTeX): "44 \text{cm}" -> "44\text{ cm}".
+    out = out.replace(/ \\text\{/g, '\\text{ ');
+    out = out.replace(/\\text\{([^{}]*)\} /g, '\\text{$1 }');
+    return out;
+}
+window.latexTextifyWords = latexTextifyWords;
+
 // MATH_CONVERT_FIX_V1: perbaikan convert rumus Unicode (MTK Lanjutan XII):
 // (1) pangkat Unicode lengkap ⁰-⁹ (dulu hanya ⁰¹²³, x⁴/x⁵ mentah);
 // (2) regex pangkat tidak lagi menelan + / - sesudah pangkat (^2-4 tetap
@@ -3508,7 +3550,10 @@ function autoConvertMathToLatex(str) {
         // dikurung — '+'/'-' sesudah pangkat BUKAN bagian pangkat: ^2-4 harus
         // tetap ^2-4, bukan ^{2-4} (dulu menelan suku berikut, bahkan bikin
         // double superscript ^...^... yang KaTeX tampilkan merah).
-        res = res.replace(/\^([0-9]{2,}|-[0-9]+|[0-9]+[a-zA-Z]|[a-zA-Z])/g, '^{$1}');
+        // Huruf sesudah angka BUKAN bagian pangkat bila huruf itu punya
+        // pangkat sendiri: a^2b^3 adalah a^2 kali b^3 — mengurung jadi
+        // a^{2b}^3 membuat double superscript (merah di KaTeX).
+        res = res.replace(/\^([0-9]{2,}|-[0-9]+|[0-9]+[a-zA-Z](?!\^)|[a-zA-Z])/g, '^{$1}');
         // Convert unicode / plain math operators to LaTeX commands
         res = res.replace(/×/g, ' \\times ');
         res = res.replace(/÷/g, ' \\div ');
@@ -3525,6 +3570,10 @@ function autoConvertMathToLatex(str) {
         // √ mentah di dalam blok membuat KaTeX protes (simbol tak dikenal).
         res = res.replace(/√\s*\(([^)]+)\)/g, ' \\sqrt{$1} ');
         res = res.replace(/√\s*([a-zA-Z0-9]+)/g, ' \\sqrt{$1} ');
+        // Akar berpangkat indeks yang lolos sebagai ^3\sqrt{...} (dari
+        // ³√ sesudah Step 0) -> \sqrt[3]{...}. ^N hanya indeks bila tidak
+        // menempel ke basis (x^3\sqrt{y} adalah x^3 kali akar y).
+        res = res.replace(/(?<![a-zA-Z0-9\)\}])\^\{?(\d+)\}?\s*\\sqrt\{/g, '\\sqrt[$1]{');
         res = res.replace(/π/g, ' \\pi ');
         // Format fractions like (a+b)/(c+d) or 3/4 if not already \frac
         if (!res.includes('\\frac')) {
@@ -3569,7 +3618,10 @@ function autoConvertMathToLatex(str) {
             return inner ? inner.slice(2, -2) : m;
         });
 
-        const formatted = formatLatexMath(clean);
+        // OMML_TEXT_SPACES_V1: kata/satuan yang ikut tertelan ke blok rumus
+        // (mis. masterMath menelan "dari ^3") dibungkus \text{} supaya
+        // tidak menempel saat dirender KaTeX.
+        const formatted = latexTextifyWords(formatLatexMath(clean));
         protectedLatex.push(`\\(${formatted}\\)`);
         return `\uE000${protectedLatex.length - 1}\uF001${trailingPunct}`;
     }
@@ -3666,6 +3718,16 @@ function autoConvertMathToLatex(str) {
     });
 
     // Step 7: Square roots (e.g. sqrt(x), sqrt(x^2+1), √x, √(2x+3), ^3√27)
+    // Akar berpangkat indeks: ³√(a⁵) sesudah Step 0 menjadi ^3√(a^5) —
+    // jadikan \sqrt[3]{a^5}. ^N hanya indeks bila tidak menempel ke basis
+    // (x^3√y adalah x^3 kali √y). Tanpa ini, masterMath menelan "^3"
+    // beserta kata sebelumnya ("dari ^3√(a^5)" -> \(dari ^3\)\(\sqrt{a^5}\)).
+    text = text.replace(/(?<![a-zA-Z0-9\)\}])\^(\d+)\s*(?:sqrt|√)\s*\(([^)]+)\)/gi, (match, deg, inner) => {
+        return wrapAndProtect(`\\sqrt[${deg}]{${inner.trim()}}`);
+    });
+    text = text.replace(/(?<![a-zA-Z0-9\)\}])\^(\d+)\s*(?:sqrt|√)\s*([a-zA-Z0-9]+)/gi, (match, deg, inner) => {
+        return wrapAndProtect(`\\sqrt[${deg}]{${inner.trim()}}`);
+    });
     text = text.replace(/(?:sqrt|√)\s*\(([^)]+)\)/gi, (match, inner) => {
         return wrapAndProtect(`\\sqrt{${inner.trim()}}`);
     });
@@ -3694,7 +3756,9 @@ function autoConvertMathToLatex(str) {
 
     // Step 10: General Equations, Inequalities, Multi-term Arithmetic & Exponent Expressions
     // E.g. 3^2×81=3^n, (32b)^15, 2x^2 - 5x + 3 = 0, U_n = a + (n-1)b, 2x + 3y ≤ 12
-    const masterMathRegex = /((?:(?:\([^\)]+\)|\b[0-9a-zA-Z\_]+)\s*[\^\_\!°√×÷\:\+\-\*\/\=\<\>≤≥≠±\~]\s*)+(?:\([^\)]+\)|\b[0-9a-zA-Z\^\_\!°√×÷\:\+\-\*\/\=\<\>≤≥≠±\~]+))/g;
+    // Operan boleh diawali '-' (pangkat negatif x^-3y^2z^2): tanpa itu
+    // masterMath hanya menelan ekornya ("3y^2z^2") dan "x^-" tertinggal.
+    const masterMathRegex = /((?:(?:\([^\)]+\)|-?\b[0-9a-zA-Z\_]+)\s*[\^\_\!°√×÷\:\+\-\*\/\=\<\>≤≥≠±\~]\s*)+(?:\([^\)]+\)|\b[0-9a-zA-Z\^\_\!°√×÷\:\+\-\*\/\=\<\>≤≥≠±\~]+))/g;
     text = text.replace(masterMathRegex, (match) => {
         const trimmed = match.trim();
         // Ignore Indonesian common word combinations
@@ -5394,6 +5458,15 @@ function ommlToLatexInnerRuns(r) {
         else if (ch.nodeType === 1 && ch.nodeName.toLowerCase().endsWith(':t')) s += ch.textContent || '';
         else if (ch.nodeType === 1) s += ommlToLatexInnerRuns(ch);
     }
+    // OMML_TEXT_SPACES_V1: run teks biasa Word (m:nor / m:sty p) adalah
+    // teks tegak, bukan variabel — bungkus \text{} supaya spasinya utuh
+    // saat dirender KaTeX (mis. "Diketahui", satuan "m").
+    const rPr = Array.from(r.childNodes || []).find(c => c.nodeType === 1 && c.nodeName.toLowerCase().endsWith(':rpr'));
+    if (rPr && s && /^[A-Za-z][A-Za-z ]*$/.test(s.trim())) {
+        const isPlain = rPr.getElementsByTagName('m:nor').length > 0 ||
+            Array.from(rPr.getElementsByTagName('m:sty')).some(el => (el.getAttribute('m:val') || '') === 'p');
+        if (isPlain) return `\\text{${s}}`;
+    }
     return s;
 }
 function wrapMathDelim(beg, end, inner) {
@@ -5423,7 +5496,9 @@ function ommlMathToLatex(oMathEl) {
             latex = latex.slice(0, a) + BS + 'begin{' + env + '}' + body + BS + 'end{' + env + '}' + latex.slice(b + closeTok.length);
         }
     }
-    return latex;
+    // OMML_TEXT_SPACES_V1: kata/satuan di dalam equation jadi \text{}
+    // supaya tidak menempel saat dirender KaTeX.
+    return latexTextifyWords(latex);
 }
 window.ommlMathToLatex = ommlMathToLatex;
 
@@ -6434,15 +6509,21 @@ function autoFormatMathExpressions(str) {
     let s = String(str).trim();
     if (!s) return '';
 
+    // OMML_TEXT_SPACES_V1: kata/satuan di dalam blok rumus dibungkus
+    // \text{} supaya tidak menempel saat dirender KaTeX.
+    const textifyBlocks = (str2) => str2
+        .replace(/\$([^$]+)\$/g, (m, inner) => '$' + latexTextifyWords(inner) + '$')
+        .replace(/\\\(([\s\S]*?)\\\)/g, (m, inner) => '\\(' + latexTextifyWords(inner) + '\\)');
+
     // If string already contains explicit $ or \( or \[
     if (s.includes('$') || s.includes('\\(') || s.includes('\\[')) {
-        return s;
+        return textifyBlocks(s);
     }
 
     // If string contains raw LaTeX commands (e.g. \frac{a}{b}, \sqrt{x}, \alpha, \times, etc.)
     if (/\\(frac|sqrt|text|begin|end|alpha|beta|gamma|theta|pi|infty|sum|int|lim|times|div|pm|le|ge|neq|approx|cdot|circ)/i.test(s)) {
         // Auto-wrap raw LaTeX command in math delimiters $ ... $
-        return `$${s}$`;
+        return `$${latexTextifyWords(s)}$`;
     }
 
     // Convert Unicode superscripts: x², x³, x⁴, aⁿ
@@ -6481,7 +6562,7 @@ function autoFormatMathExpressions(str) {
     });
 
     s = s.replace(/\$\$/g, '$');
-    return s;
+    return textifyBlocks(s);
 }
 
 function cleanAndFormatMathCellContent(cell, autoMath = true) {
