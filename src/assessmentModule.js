@@ -4690,7 +4690,11 @@ async function renderStudentCBTList(container, isRefresh = false) {
 
         const grades = appState.studentExamGrades || JSON.parse(localStorage.getItem('madrasah_student_exam_grades') || '{}') || {};
         const gr = grades[key1] || grades[key2];
-        const scoreText = gr ? (gr.finalScore !== null && gr.finalScore !== undefined ? `Nilai: ${gr.finalScore}` : 'Nilai: Sedang Dikoreksi') : 'Selesai';
+        // SHOW_SCORE_HIDE_V1: centang "Tampilkan Nilai ke Siswa" mati ->
+        // angka nilai tidak ditampilkan di kartu siswa (sama seperti review).
+        const scoreText = ex.showScore === false
+            ? 'Nilai: Disembunyikan Guru'
+            : (gr ? (gr.finalScore !== null && gr.finalScore !== undefined ? `Nilai: ${gr.finalScore}` : 'Nilai: Sedang Dikoreksi') : 'Selesai');
 
         let badgeHtml = '';
         let actionBtnHtml = '';
@@ -4699,7 +4703,9 @@ async function renderStudentCBTList(container, isRefresh = false) {
         if (isDone) {
             badgeHtml = `<span class="px-2.5 py-1 bg-slate-100 text-slate-600 rounded-xl text-[10px] font-bold">Sudah Dikerjakan</span>`;
             let downloadBtnHtml = '';
-            const resultIsFinal = Boolean(gr && gr.isGraded === true && gr.finalScore !== null && gr.finalScore !== undefined);
+            // SHOW_SCORE_HIDE_V1: nilai tersamar dari server (finalScore null)
+            // tetap berarti koreksi selesai bila showScore mati.
+            const resultIsFinal = Boolean(gr && gr.isGraded === true && (ex.showScore === false || (gr.finalScore !== null && gr.finalScore !== undefined)));
             if (ex.allowDownloadResult && resultIsFinal) {
                 downloadBtnHtml = `
                     <button type="button" onclick="downloadStudentExamPDF('${ex.id}')" class="mt-2 w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition cursor-pointer flex items-center justify-center gap-1.5 shadow-sm">
@@ -12503,7 +12509,11 @@ async function downloadStudentExamPDF(examId) {
     doc.text("Nilai Ujian:", 105, 54);
     doc.setFont("helvetica", "bold");
     doc.setTextColor(220, 38, 38); // red-600
-    const finalScoreStr = reviewData.finalScore !== null && reviewData.finalScore !== undefined ? String(reviewData.finalScore) : 'Sedang Dikoreksi';
+    // SHOW_SCORE_HIDE_V1: nilai disembunyikan guru -> jangan tulis
+    // "Sedang Dikoreksi" untuk ujian yang koreksinya sudah selesai.
+    const finalScoreStr = reviewData.showScore === false
+        ? 'Disembunyikan Guru'
+        : (reviewData.finalScore !== null && reviewData.finalScore !== undefined ? String(reviewData.finalScore) : 'Sedang Dikoreksi');
     doc.text(finalScoreStr, 135, 54);
 
     doc.setTextColor(51, 65, 85); // reset slate-700

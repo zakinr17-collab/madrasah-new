@@ -14302,6 +14302,21 @@ app.get("/api/exam-monitoring-state", requireAuth, requireRole(['teacher', 'guru
   });
 });
 
+// SHOW_SCORE_HIDE_V1: jadwal dengan showScore mati tidak mengirim angka
+// nilai ke akun siswa — nilai akhir, nilai PG/essay, jumlah benar, dan
+// nilai per soal essay disamarkan; status koreksi (isGraded) tetap ada.
+function redactGradeForStudent(grade: any, exam: any): any {
+  if (!grade || exam?.showScore !== false) return grade;
+  return {
+    ...grade,
+    finalScore: null,
+    pgScore: null,
+    essayScore: null,
+    correctPGCount: null,
+    essayGrades: {}
+  };
+}
+
 // Poin 1 & 4: Endpoint for Student Exam Summary (Replaces /api/exam-monitoring-state for students)
 app.get("/api/exam/my-summary", (req, res) => {
   const authUser = getAuthUser(req);
@@ -14340,7 +14355,7 @@ app.get("/api/exam/my-summary", (req, res) => {
       completedMap[publicKey] = completedExams[key];
     }
     if (studentExamGrades[key]) {
-      studentGrades[publicKey] = studentExamGrades[key];
+      studentGrades[publicKey] = summaryIsStudent ? redactGradeForStudent(studentExamGrades[key], ex) : studentExamGrades[key];
     }
 
     const session = activeExamSessions[key];
@@ -15488,7 +15503,8 @@ app.get("/api/exam/my-result-download", requireAuth, requireRole(['student', 'si
       success: true,
       studentId,
       examId,
-      finalScore: grade.finalScore,
+      showScore: context.exam?.showScore !== false,
+      finalScore: context.exam?.showScore === false ? null : grade.finalScore,
       questions: resultQuestions
     });
   } catch (error: any) {
@@ -16196,7 +16212,7 @@ app.post("/api/exam/attempt/finish", cbtAsyncEndpoint(async (req, res) => {
     message: isStaffForceFinish
       ? "Force Finish berhasil. Jawaban tersimpan dipertahankan dan dinilai oleh server."
       : "Ujian berhasil diselesaikan dan dinilai oleh server",
-    grade: finalGrade,
+    grade: isStaffForceFinish ? finalGrade : redactGradeForStudent(finalGrade, context.exam),
     forceFinished: isStaffForceFinish,
     answeredCount,
     totalQuestions: masterQuestions.length
