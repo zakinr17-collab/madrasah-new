@@ -235,6 +235,70 @@ function getTeacherAllowedSubjects() {
     return matched;
 }
 
+// QB_ORPHAN_ADOPT_V1: soal menempel ke bank soal lewat KODE (teks), bukan id
+// grup. Soal yatim = kode soal tidak cocok dengan bank mana pun di madrasah
+// ini (sisa hapusan bank sebelum ada hapus-berantai). Helper di bawah
+// menyamakan hitungan klien dengan yang benar-benar dihapus server
+// (POST /api/questions/cleanup-orphans) dan mencegah bank baru mengadopsi
+// soal yatim diam-diam.
+function qbNormCode(code) { return String(code || '').trim().toLowerCase(); }
+function qbAllGroupCodes(groups) {
+    return new Set((groups || []).map(bg => qbNormCode(bg && bg.code)).filter(Boolean));
+}
+// Soal yatim yang berkode `code` — kosong bila kode itu milik bank yang ada.
+function qbOrphansWithCode(questions, groups, code) {
+    const target = qbNormCode(code);
+    if (!target) return [];
+    if (qbAllGroupCodes(groups).has(target)) return [];
+    return (questions || []).filter(q => qbNormCode(q && q.code) === target);
+}
+// Kode bawaan berikutnya: nomor terbesar KODE-SOAL-N di antara bank DAN
+// kode soal (termasuk yatim) + 1 — nomor lama tidak dipakai ulang, supaya
+// bank baru tidak mengadopsi soal yatim berkode sama.
+function qbNextBankCode(groups, questions) {
+    let max = 0;
+    const scan = (code) => {
+        const m = /^KODE-SOAL-(\d+)$/i.exec(String(code || '').trim());
+        if (m) max = Math.max(max, parseInt(m[1], 10) || 0);
+    };
+    (groups || []).forEach(bg => scan(bg && bg.code));
+    (questions || []).forEach(q => scan(q && q.code));
+    return 'KODE-SOAL-' + (max + 1);
+}
+// Cerminan teacherAllowedSubjectRefs di server: id/nama/kode mapel guru
+// dalam bentuk mentah, huruf kecil, dan ternormalisasi.
+function qbTeacherSubjectRefs(subjects) {
+    const refs = new Set();
+    (subjects || []).forEach(s => {
+        [s && s.id, s && s.name, s && s.code].forEach(v => {
+            const ref = String(v || '').trim();
+            if (!ref) return;
+            refs.add(ref);
+            refs.add(ref.toLowerCase());
+            const normalized = ref.toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (normalized) refs.add(normalized);
+        });
+    });
+    return refs;
+}
+// Jumlah soal yatim yang akan dihapus server untuk pengguna ini. Untuk guru,
+// server hanya menghapus yatim yang mapelnya diampu guru itu (cabang kode
+// bank tidak mungkin terpenuhi untuk yatim), jadi soal mapel lain — banked
+// maupun yatim — tidak ikut terhitung.
+function qbOrphanCount(questions, groups, isTeacher, teacherRefs) {
+    const groupCodes = qbAllGroupCodes(groups);
+    return (questions || []).filter(q => {
+        if (!q) return false;
+        if (groupCodes.has(qbNormCode(q.code))) return false;
+        if (!isTeacher) return true;
+        const raw = String(q.subjectId || q.subject || '').trim();
+        if (!raw) return false;
+        if (teacherRefs && (teacherRefs.has(raw) || teacherRefs.has(raw.toLowerCase()))) return true;
+        const normalized = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+        return Boolean(normalized) && Boolean(teacherRefs) && teacherRefs.has(normalized);
+    }).length;
+}
+
 function renderQuestionBankModule(container) {
     if (!container) container = document.getElementById('view-container');
     if (!container) return;
@@ -299,8 +363,11 @@ function renderQuestionBankModule(container) {
 
     const activeCode = appState.activeBankGroupCode || '';
 
-    // Soal yatim: kodenya tidak cocok dengan bank soal mana pun yang tampil.
-    const orphanCount = (questionBank || []).filter(q => !(questionBankGroups || []).some(bg => String(bg.code || '').trim().toLowerCase() === String(q.code || '').trim().toLowerCase())).length;
+    // Soal yatim: kodenya tidak cocok dengan bank soal mana pun di madrasah
+    // ini. Dihitung terhadap SEMUA bank (bukan saringan mapel guru) dan,
+    // untuk guru, hanya yatim yang bisa dihapus server untuk guru itu —
+    // supaya tombol "Bersihkan Soal Yatim" benar-benar bisa sampai nol.
+    const orphanCount = qbOrphanCount(questionBank, allQuestionBankGroups, isTeacher, isTeacher ? qbTeacherSubjectRefs(getTeacherAllowedSubjects()) : null);
 
     // QB_COLLECTIONS_V1: tingkat grup di atas bank soal (kode).
     const bankCollections = Array.isArray(appState.questionBankCollections) ? appState.questionBankCollections : [];
@@ -678,7 +745,7 @@ function openQuestionBankGroupModal(editId = null) {
                 <form onsubmit="saveQuestionBankGroup(event)" class="space-y-3 text-xs sm:text-sm">
                     <div>
                         <label class="block text-xs uppercase text-slate-500 mb-1">Kode Soal</label>
-                        <input type="text" id="gb-code" value="${qbEscapeAttr(editing ? editing.code : ('KODE-SOAL-' + (appState.questionBankGroups.length + 1)))}" required class="w-full px-4 py-2.5 bg-slate-50 border rounded-2xl font-mono">
+                        <input type="text" id="gb-code" value="${qbEscapeAttr(editing ? editing.code : qbNextBankCode(appState.questionBankGroups, appState.questionBank))}" required class="w-full px-4 py-2.5 bg-slate-50 border rounded-2xl font-mono">
                     ${editing ? `<input type="hidden" id="gb-edit-id" value="${qbEscapeAttr(editing.id)}">` : ''}
                     </div>
                     <div>
@@ -727,10 +794,37 @@ async function saveQuestionBankGroup(e) {
     const dupCode = (appState.questionBankGroups || []).find(bg => String(bg.id) !== String(editId || '') && String(bg.code || '').trim().toLowerCase() === code.toLowerCase());
     if (dupCode) { showToast('Kode bank soal sudah dipakai di madrasah ini. Buka bank soal yang sudah ada, atau pakai kode lain.', 'error'); return; }
 
+    // QB_ORPHAN_ADOPT_V1: kode ini mungkin masih dipakai soal yatim (bank
+    // lamanya sudah terhapus). Bank berkode itu akan langsung mengadopsi
+    // soal yatimnya — minta konfirmasi dulu supaya tidak kaget.
+    const adoptOrphans = qbOrphansWithCode(appState.questionBank, appState.questionBankGroups, code);
+    const proceedSave = async () => {
     if (editId) {
         const grp = (appState.questionBankGroups || []).find(bg => String(bg.id) === String(editId));
         if (!grp) { showToast('Bank soal tidak ditemukan.', 'error'); return; }
         const oldCode = grp.code;
+        // PUT dulu: penolakan server (mis. kode kembar 409) tidak boleh
+        // meninggalkan perubahan lokal yang tidak diakui server. Gagal
+        // jaringan (offline) tetap menyimpan lokal seperti sebelumnya.
+        let serverRejected = null;
+        try {
+            const res = await fetch(`/api/question-bank-groups/${encodeURIComponent(editId)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ code, subjectId, classId, collectionId })
+            });
+            const payload = await res.json().catch(() => null);
+            if (!res.ok) serverRejected = (payload && payload.message) || 'Gagal memperbarui bank soal di server.';
+        } catch (err) {}
+        if (serverRejected) {
+            showToast(serverRejected, 'error');
+            if (typeof syncKeyFromServer === 'function') {
+                await syncKeyFromServer('questionBankGroups');
+                await syncKeyFromServer('questionBank');
+            }
+            renderQuestionBankModule(document.getElementById('view-container'));
+            return;
+        }
         grp.code = code;
         grp.subjectId = subjectId;
         grp.classId = classId;
@@ -742,13 +836,6 @@ async function saveQuestionBankGroup(e) {
             });
             saveState('questionBank');
         }
-        try {
-            await fetch(`/api/question-bank-groups/${encodeURIComponent(editId)}`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ code, subjectId, classId, collectionId })
-            });
-        } catch (err) {}
         saveState('questionBankGroups');
         closeModal();
         showToast('Bank soal berhasil diperbarui!', 'success');
@@ -757,20 +844,36 @@ async function saveQuestionBankGroup(e) {
     }
 
     const newGroup = { id: 'BG' + Date.now(), code, subjectId, classId, collectionId, createdAt: new Date().toISOString(), ...qbCurrentTenantTag() }; // QB_COLLECTIONS_V1
-    appState.questionBankGroups.push(newGroup);
-
+    let savedGroup = newGroup;
+    let serverRejected = null;
     try {
-        await fetch('/api/question-bank-groups', {
+        const res = await fetch('/api/question-bank-groups', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(newGroup)
         });
+        const payload = await res.json().catch(() => null);
+        if (!res.ok) serverRejected = (payload && payload.message) || 'Gagal menyimpan bank soal di server.';
+        else if (payload && payload.group) savedGroup = payload.group;
     } catch (err) {}
+    if (serverRejected) {
+        showToast(serverRejected, 'error');
+        if (typeof syncKeyFromServer === 'function') await syncKeyFromServer('questionBankGroups');
+        renderQuestionBankModule(document.getElementById('view-container'));
+        return;
+    }
+    appState.questionBankGroups.push(savedGroup);
 
     saveState('questionBankGroups');
     closeModal();
     showToast('Bank soal berhasil disimpan!', 'success');
     renderQuestionBankModule(document.getElementById('view-container'));
+    };
+    if (adoptOrphans.length > 0) {
+        showConfirmModal(`Ada ${adoptOrphans.length} soal yatim berkode "${code}" (bank soalnya sudah terhapus). Soal itu akan langsung masuk ke bank soal ini. Lanjutkan?`, proceedSave);
+        return;
+    }
+    await proceedSave();
 }
 
 async function deleteQuestionBankGroup(id) {
@@ -4961,7 +5064,7 @@ function openImportConvertedToBankModal() {
                     <div id="section-import-new" class="hidden space-y-3 p-4 bg-slate-50 rounded-2xl border border-slate-200">
                         <div>
                             <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">Kode Soal Baru <span class="text-rose-500">*</span></label>
-                            <input type="text" id="import-bank-code-new" value="KODE-SOAL-${(appState.questionBankGroups || []).length + 1}" class="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold focus:ring-2 focus:ring-indigo-500" placeholder="misal: MTK-X-PAS-2026" />
+                            <input type="text" id="import-bank-code-new" value="${qbNextBankCode(appState.questionBankGroups, appState.questionBank)}" class="w-full px-4 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold focus:ring-2 focus:ring-indigo-500" placeholder="misal: MTK-X-PAS-2026" />
                         </div>
                         <div>
                             <label class="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">Mata Pelajaran <span class="text-rose-500">*</span></label>
@@ -5095,20 +5198,44 @@ async function executeImportConvertedToBank(e) {
             return;
         }
 
-        // Create new bank group if not existing
-        let group = (appState.questionBankGroups || []).find(bg => String(bg.code) === String(targetCode));
-        if (!group) {
-            group = { id: 'BG' + Date.now(), code: targetCode, subjectId: targetSubjectId, classId: targetClassId, collectionId: document.getElementById('import-bank-collection-new')?.value || '' }; // QB_COLLECTIONS_V1
-            appState.questionBankGroups.push(group);
-
+        // QB_ORPHAN_ADOPT_V1: samakan cek kembar dengan modal bank soal
+        // (tanpa spasi & huruf besar-kecil) — "mtk-1" adalah bank "MTK-1"
+        // yang sama, bukan bank baru.
+        let group = (appState.questionBankGroups || []).find(bg => qbNormCode(bg.code) === qbNormCode(targetCode));
+        if (group) {
+            targetCode = group.code;
+            targetSubjectId = group.subjectId;
+            targetClassId = group.classId;
+        } else {
+            // Bank berkode ini akan mengadopsi soal yatim berkode sama —
+            // minta konfirmasi dulu.
+            const adoptOrphans = qbOrphansWithCode(appState.questionBank, appState.questionBankGroups, targetCode);
+            if (adoptOrphans.length > 0 && window.__cvtAdoptConfirmedCode !== qbNormCode(targetCode)) {
+                showConfirmModal(`Ada ${adoptOrphans.length} soal yatim berkode "${targetCode}" (bank soalnya sudah terhapus). Soal itu akan langsung masuk ke bank soal ini. Lanjutkan impor?`, () => {
+                    window.__cvtAdoptConfirmedCode = qbNormCode(targetCode);
+                    executeImportConvertedToBank();
+                });
+                return;
+            }
+            window.__cvtAdoptConfirmedCode = null;
+            group = { id: 'BG' + Date.now(), code: targetCode, subjectId: targetSubjectId, classId: targetClassId, collectionId: document.getElementById('import-bank-collection-new')?.value || '', ...qbCurrentTenantTag() }; // QB_COLLECTIONS_V1
+            let serverRejected = null;
             try {
-                await fetch('/api/question-bank-groups', {
+                const res = await fetch('/api/question-bank-groups', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(group)
                 });
+                const payload = await res.json().catch(() => null);
+                if (!res.ok) serverRejected = (payload && payload.message) || 'Gagal membuat bank soal di server.';
+                else if (payload && payload.group) group = payload.group;
             } catch (err) {}
-
+            if (serverRejected) {
+                showToast(serverRejected, 'error');
+                if (typeof syncKeyFromServer === 'function') await syncKeyFromServer('questionBankGroups');
+                return;
+            }
+            appState.questionBankGroups.push(group);
             saveState('questionBankGroups');
         }
     }
