@@ -13234,6 +13234,13 @@ app.post("/api/question-bank-groups", requireAuth, requireRole(['teacher', 'guru
   if (isTeacherRequest(req) && !teacherCanAccessSubjectRef(req, subjectId)) {
     return res.status(403).json({ success: false, message: "Guru hanya dapat membuat bank soal untuk mata pelajaran yang diampu." });
   }
+  // QB_ORPHAN_ADOPT_V1: kode bank tidak boleh kembar di madrasah ini —
+  // soal menempel ke bank lewat kode, jadi dua bank berkode sama berbagi
+  // satu set soal yang sama.
+  const dupGroup = filterByMadrasah(questionBankGroups || [], req).some((g: any) => String(g?.code || '').trim().toLowerCase() === String(code).trim().toLowerCase());
+  if (dupGroup) {
+    return res.status(409).json({ success: false, message: "Kode bank soal sudah dipakai di madrasah ini." });
+  }
   const newGrp = tagNewRecord({
     id: req.body.id || ("BG_" + Date.now()),
     code,
@@ -13256,6 +13263,10 @@ app.put("/api/question-bank-groups/:id", requireAuth, requireRole(['teacher', 'g
   }
   const { code, subjectId, classId, collectionId } = req.body || {};
   if (!code) return res.status(400).json({ success: false, message: "Kode bank soal wajib diisi." });
+  // QB_ORPHAN_ADOPT_V1: sama seperti POST — kode baru tidak boleh
+  // menabrak kode bank lain di madrasah ini.
+  const dupGroup = filterByMadrasah(questionBankGroups || [], req).some((g: any) => String(g?.id) !== String(resolved.item?.id) && String(g?.code || '').trim().toLowerCase() === String(code).trim().toLowerCase());
+  if (dupGroup) return res.status(409).json({ success: false, message: "Kode bank soal sudah dipakai di madrasah ini." });
   const oldCode = resolved.item.code;
   resolved.item.code = code;
   if (subjectId !== undefined) resolved.item.subjectId = subjectId;
