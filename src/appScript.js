@@ -1,7 +1,11 @@
 const AUTH_SESSION_TOKEN_KEY = 'madrasah_auth_token';
 
 function escapeHtml(value) {
-    return String(value ?? '').replace(/[&<>"']/g, ch => ({
+    // QB_ENTITY_DECODE_V1: escape pusat aplikasi — normalkan entitas lama
+    // ("&amp;") ke karakter aslinya dulu, supaya teks tersimpan ter-escape
+    // tidak tampil sebagai "amp;" (mis. pemisah kolom matriks). appDecode-
+    // LegacyEntities dideklarasikan di bawah (function declaration, terangkat).
+    return appDecodeLegacyEntities(String(value ?? '')).replace(/[&<>"']/g, ch => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     })[ch]);
 }
