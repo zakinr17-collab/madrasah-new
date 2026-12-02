@@ -73,7 +73,7 @@ function qbDecodeLegacyEntities(value) {
 
     // Normalize legacy/pre-escaped question text back to literal characters.
     // HTML sinks must still call qbEscapeHtml/renderCbtTableCell afterwards.
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 6; pass++) { // QB_ENTITY_DECODE_V1: sampai stabil (teks bisa ter-escape berlapis)
         const next = text
             .replace(/&amp;/gi, '&')
             .replace(/&lt;/gi, '<')
