@@ -1,8 +1,27 @@
 var appState = window.appState || {};
 // Assessment Module: Exam Schedule, CBT Player with PiP Camera & Countdown, Live Monitoring & Evaluation
 
+function assessmentDecodeLegacyEntities(value) {
+    // QB_ENTITY_DECODE_V1: sama seperti qbDecodeLegacyEntities di cbtModules —
+    // teks soal lama yang tersimpan ter-escape ("&amp;") dinormalkan ke karakter
+    // aslinya sebelum di-escape ulang untuk tampilan.
+    let text = String(value === undefined || value === null ? '' : value);
+    if (!text || !/&(?:amp|lt|gt|quot|apos|#0*39|#x0*27);/i.test(text)) return text;
+    for (let pass = 0; pass < 2; pass++) {
+        const next = text
+            .replace(/&amp;/gi, '&')
+            .replace(/&lt;/gi, '<')
+            .replace(/&gt;/gi, '>')
+            .replace(/&quot;/gi, '"')
+            .replace(/&apos;|&#0*39;|&#x0*27;/gi, "'");
+        if (next === text) break;
+        text = next;
+    }
+    return text;
+}
+
 function assessmentEscapeHtml(value) {
-    const raw = String(value === undefined || value === null ? '' : value);
+    const raw = assessmentDecodeLegacyEntities(String(value === undefined || value === null ? '' : value));
     if (typeof window.escapeHtml === 'function') return window.escapeHtml(raw);
     return raw.replace(/[&<>"']/g, ch => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'

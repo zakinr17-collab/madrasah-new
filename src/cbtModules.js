@@ -2,7 +2,9 @@ var appState = window.appState || {};
 // CBT & Academic Modules: Bank Soal, Gemini AI Generator, Assessment, Monitoring, Evaluasi, Nilai & Jurnal
 
 function qbEscapeHtml(value) {
-    const raw = String(value ?? '');
+    // QB_ENTITY_DECODE_V1: teks lama yang tersimpan ter-escape ("&amp;") dinormalkan
+    // dulu supaya "&" pemisah kolom matriks tidak tampil sebagai tulisan "amp".
+    const raw = qbDecodeLegacyEntities(String(value ?? ''));
     if (typeof window.escapeHtml === 'function') return window.escapeHtml(raw);
     return raw.replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
@@ -5756,11 +5758,13 @@ async function executeImportConvertedToBank(e) {
             subjectId: targetSubjectId,
             classId: targetClassId,
             type: isEssay ? 'essay' : 'mc',
-            question: q.questionText || '',
+            // QB_ENTITY_DECODE_V1: simpan teks bersih (tanpa entitas HTML) supaya
+            // "&" matriks tidak berubah jadi "&amp;" di penyimpanan.
+            question: qbDecodeLegacyEntities(q.questionText || ''),
             imageUrl: q.imageUrl || '',
-            options: isEssay ? [] : opts,
+            options: isEssay ? [] : opts.map(o => qbDecodeLegacyEntities(o)),
             optionImages: isEssay ? [] : optImgs,
-            answer: answerVal,
+            answer: qbDecodeLegacyEntities(answerVal),
             explanation: ''
         };
 
