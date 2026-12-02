@@ -2742,7 +2742,7 @@ const persistedSnapshotKeys = [
   'completedExams', 'forceFinishedExams', 'studentExamAnswers',
   'studentExamQuestions', 'studentExamMasterQuestions', 'studentExamGrades',
   'studentTabSwitches', 'studentOutOfTab', 'blockedStudents', 'examMessages',
-  'examViolationLogs', 'settings', 'childguardRules', 'childguardLogs',
+  'examViolationLogs', 'examArchiveIndex', 'settings', 'childguardRules', 'childguardLogs',
   'childguardLocations', 'childguardStatus', 'importGroups', 'photoCloudinaryMap',
   'eduGames', 'gameAttempts', 'learningProgress', 'madrasahs', 'tokenRequests', 'usedActivationKeys'
 ];
@@ -3305,6 +3305,7 @@ function updateMemoryKey(key: string, value: any) {
   else if (key === 'blockedStudents') blockedStudents = value;
   else if (key === 'examMessages') examMessages = value;
   else if (key === 'examViolationLogs') examViolationLogs = value;
+  else if (key === 'examArchiveIndex') examArchiveIndex = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   else if (key === 'settings') appSettings = value;
   else if (key === 'childguardRules') childguardRules = value;
   else if (key === 'childguardLogs') childguardLogs = value;
@@ -3368,6 +3369,7 @@ function getMemoryKeyValue(key: string) {
   if (key === 'blockedStudents') return blockedStudents;
   if (key === 'examMessages') return examMessages;
   if (key === 'examViolationLogs') return examViolationLogs;
+  if (key === 'examArchiveIndex') return examArchiveIndex;
   if (key === 'settings') return appSettings;
   if (key === 'childguardRules') return childguardRules;
   if (key === 'childguardLogs') return childguardLogs;
@@ -4636,6 +4638,7 @@ function clearRuntimeLivecamFrame(key: any) {
 let studentExamGrades = bootStore['studentExamGrades'] || {};
 let examMessages = bootStore['examMessages'] || {};
 let examViolationLogs: Record<string, any[]> = bootStore['examViolationLogs'] || {};
+let examArchiveIndex: Record<string, any> = bootStore['examArchiveIndex'] || {}; // EXAM_DETAIL_ARCHIVE_V1
 let importGroups: any[] = bootStore['importGroups'] || [];
 let questionBankCollections: any[] = bootStore['questionBankCollections'] || []; // QB_COLLECTIONS_V1: grup di atas bank soal (kode)
 let eduGames: any[] = bootStore['eduGames'] || [];
@@ -5113,7 +5116,65 @@ async function hydrate() {
     const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("DB Timeout")), 4000));
     await Promise.race([testPromise, timeoutPromise]);
     
-    const res = await pool.query("SELECT key, value FROM app_store");
+        // EXAM_DETAIL_ARCHIVE_V1: staged hydration. Fetch keys first, then base rows,
+    // then only the delta rows that belong to exams still hot. Archived exam
+    // detail stays in SQL until a teacher/student actually opens that exam.
+    let stagedRows: any[] | null = null;
+    let excludedArchiveRows = 0;
+    try {
+      const keyRes = await pool.query("SELECT key FROM app_store");
+      const allKeys: string[] = keyRes.rows.map((r: any) => String(r.key));
+      const fetchValuesByKeys = async (keys: string[]) => {
+        const out: any[] = [];
+        for (let i = 0; i < keys.length; i += 400) {
+          const chunk = keys.slice(i, i + 400);
+          if (chunk.length === 0) continue;
+          const r = await pool.query("SELECT key, value FROM app_store WHERE key = ANY($1)", [chunk]);
+          out.push(...r.rows);
+        }
+        return out;
+      };
+      const nonDeltaKeys = allKeys.filter((k) => !k.startsWith('delta::'));
+      const baseRows = await fetchValuesByKeys(nonDeltaKeys);
+      const baseData = parseDbRows(baseRows);
+      const bootIndex = baseData['examArchiveIndex'] && typeof baseData['examArchiveIndex'] === 'object' && !Array.isArray(baseData['examArchiveIndex'])
+        ? baseData['examArchiveIndex'] : {};
+      const bootStudents = Array.isArray(baseData['students']) ? baseData['students'] : [];
+      const bootTenantSets = new Map<string, Set<string>>();
+      const bootSetFor = (tenant: string) => {
+        if (!bootTenantSets.has(tenant)) {
+          const counts = new Map<string, number>();
+          for (const s of bootStudents) { const id = String(s?.id || ''); if (id) counts.set(id, (counts.get(id) || 0) + 1); }
+          bootTenantSets.set(tenant, new Set(bootStudents
+            .filter((s: any) => canonicalRealtimeTenant(s?.madrasahId || s?.madrasahSlug || 'default') === tenant && counts.get(String(s?.id || '')) === 1)
+            .map((s: any) => String(s.id))));
+        }
+        return bootTenantSets.get(tenant)!;
+      };
+      const bootArchived = Object.values(bootIndex) as any[];
+      const isArchivedDeltaDbKey = (dbKey: string): boolean => {
+        for (const storeName of EXAM_ARCHIVE_DETAIL_STORES) {
+          const prefix = `delta::${storeName}::`;
+          if (!dbKey.startsWith(prefix)) continue;
+          const itemKey = dbKey.substring(prefix.length);
+          for (const entry of bootArchived) {
+            const tenant = canonicalRealtimeTenant(entry?.tenant);
+            if (examArchiveKeyBelongs(itemKey, tenant, String(entry?.examId || ''), bootSetFor(tenant))) return true;
+          }
+          return false;
+        }
+        return false;
+      };
+      const deltaKeys = allKeys.filter((k) => k.startsWith('delta::'));
+      const wantedDeltaKeys = deltaKeys.filter((k) => !isArchivedDeltaDbKey(k));
+      excludedArchiveRows = deltaKeys.length - wantedDeltaKeys.length;
+      const deltaRows = await fetchValuesByKeys(wantedDeltaKeys);
+      stagedRows = [...baseRows, ...deltaRows];
+    } catch (stagedErr: any) {
+      console.warn('[Hydration] staged fetch failed, falling back to full fetch:', stagedErr?.message || stagedErr);
+      stagedRows = null;
+    }
+    const res = stagedRows ? { rows: stagedRows } : await pool.query("SELECT key, value FROM app_store");
     const dbData = parseDbRows(res.rows);
     if (isOfflineMode && res.rows.length > 0) {
       const dbImageMigration = migrateOfflineInlineImagesAtStartup(dbData);
@@ -5165,6 +5226,11 @@ async function hydrate() {
     
     // NIS is only unique inside one madrasah. Never collapse students across tenants.
     students = dedupeStudentsByTenantAndNis(students || []);
+    examArchiveIndex = dbData['examArchiveIndex'] && typeof dbData['examArchiveIndex'] === 'object' && !Array.isArray(dbData['examArchiveIndex']) ? dbData['examArchiveIndex'] : {}; // EXAM_DETAIL_ARCHIVE_V1
+    const strippedArchiveRecords = examArchiveStripArchivedFromDbData(dbData);
+    if (excludedArchiveRows > 0 || strippedArchiveRecords > 0) {
+      console.log(`[ExamArchive] Boot kept ${Object.keys(examArchiveIndex).length} archived exam(s) in SQL (${excludedArchiveRows} delta row(s) skipped, ${strippedArchiveRecords} base record(s) stripped).`);
+    }
 
     // Merge database partitions back into active arrays on boot if fetched from database
     if (dbData['attendance'] !== undefined) {
@@ -5235,6 +5301,8 @@ async function hydrate() {
     applyExtendedDbState(dbData);
 
     capturePersistedMemorySnapshots();
+    console.log(`[ExamArchive] Hot exam detail in memory: answers=${Object.keys(studentExamAnswers || {}).length}, questions=${Object.keys(studentExamQuestions || {}).length}, master=${Object.keys(studentExamMasterQuestions || {}).length}, violationLogs=${Object.keys(examViolationLogs || {}).length}, archivedExams=${Object.keys(examArchiveIndex || {}).length}.`);
+    scheduleExamDetailArchiver(); // EXAM_DETAIL_ARCHIVE_V1
     hasHydratedPersistentState = true;
 
     try {
@@ -5385,6 +5453,8 @@ async function refreshInmemoryState(force = false) {
         if (dbData['teachers'] !== undefined) teachers = dbData['teachers'];
         if (dbData['students'] !== undefined) {
           students = dedupeStudentsByTenantAndNis(dbData['students'] || []);
+        examArchiveIndex = dbData['examArchiveIndex'] && typeof dbData['examArchiveIndex'] === 'object' && !Array.isArray(dbData['examArchiveIndex']) ? dbData['examArchiveIndex'] : {}; // EXAM_DETAIL_ARCHIVE_V1
+        examArchiveStripArchivedFromDbData(dbData);
         }
         if (dbData['attendance'] !== undefined) {
           const archives: any[] = [];
@@ -5509,6 +5579,19 @@ app.use(async (req, res, next) => {
 });
 
 // ----------------------------------------------------
+// EXAM_DETAIL_ARCHIVE_V1: surface slow API requests in the server log so
+// capacity problems are visible with route + duration, not guessed.
+app.use((req: any, res: any, next: any) => {
+  const startedAt = Date.now();
+  res.on('finish', () => {
+    const ms = Date.now() - startedAt;
+    if (ms >= 2000 && String(req.path || '').startsWith('/api/')) {
+      console.warn(`[SlowRequest] ${req.method} ${req.path} ${ms}ms status=${res.statusCode}`);
+    }
+  });
+  next();
+});
+
 // API Endpoints
 // ----------------------------------------------------
 
@@ -14384,7 +14467,7 @@ app.get("/api/exam/my-summary", (req, res) => {
 });
 
 // Phase 1 Endpoint: Isolated Student State (GET /api/exam/my-state)
-app.get("/api/exam/my-state", (req, res) => {
+app.get("/api/exam/my-state", async (req, res) => {
   const authUser = getAuthUser(req);
   if (!authUser) {
     return res.status(401).json({ success: false, message: "Akses ditolak: Silakan login terlebih dahulu." });
@@ -14399,6 +14482,7 @@ app.get("/api/exam/my-state", (req, res) => {
   const stateContext = getExamAttemptContext(req, authUser, sId, eId);
   if (rejectExamAttemptContext(res, stateContext)) return;
   const matchedExam: any = stateContext.exam;
+  await ensureExamDetailLoaded(eId, canonicalRealtimeTenant(matchedExam?.madrasahId || matchedExam?.madrasahSlug || 'default')); // EXAM_DETAIL_ARCHIVE_V1
   const key1 = resolveExamStateKey(req, sId, eId);
   const key2 = legacyExamStateKey(sId, eId);
 
@@ -14602,6 +14686,7 @@ app.post("/api/exam/attempt/start", cbtAsyncEndpoint(async (req, res) => {
   if (rejectExamAttemptContext(res, context)) return;
   const matchedExam: any = context.exam;
 
+  await ensureExamDetailLoaded(eId, canonicalRealtimeTenant(matchedExam?.madrasahId || matchedExam?.madrasahSlug || 'default')); // EXAM_DETAIL_ARCHIVE_V1
   // A material prerequisite only controls starting a NEW attempt for its
   // particular schedule. Never interrupt an existing valid in-progress CBT.
   const currentAttempt = activeExamSessions[key];
@@ -15271,9 +15356,9 @@ app.get("/api/exam/review", requireAuth, requireRole(['teacher', 'guru', 'admin'
     if (!authUser || !studentId || !examId) {
       return res.status(400).json({ success: false, message: "studentId dan examId wajib diisi." });
     }
-
     const context = getExamAttemptContext(req, authUser, studentId, examId);
     if (rejectExamAttemptContext(res, context)) return;
+    await ensureExamDetailLoaded(examId, canonicalRealtimeTenant(context.exam?.madrasahId || context.exam?.madrasahSlug || 'default')); // EXAM_DETAIL_ARCHIVE_V1
 
     const key = resolveExamStateKey(req, studentId, examId);
     const refreshedAttempt = await refreshAttemptAnswerKeysFromCurrentBank(req, key, context.exam);
@@ -15373,6 +15458,7 @@ app.get("/api/exam/my-review", requireAuth, requireRole(['student', 'siswa', 'cl
 
     // CBT_REVIEW_GATE_V1: hold the review until the exam is over for everyone
     // (or the teacher opens it), so finished students cannot leak questions.
+    await ensureExamDetailLoaded(examId, canonicalRealtimeTenant(context.exam?.madrasahId || context.exam?.madrasahSlug || 'default')); // EXAM_DETAIL_ARCHIVE_V1
     if (!isExamReviewOpenForStudent(context.exam)) {
       return res.status(403).json({ success: false, reviewLocked: true, message: "Review jawaban dibuka setelah ujian berakhir untuk semua siswa, atau setelah guru membukanya." });
     }
@@ -15442,6 +15528,7 @@ app.get("/api/exam/my-result-download", requireAuth, requireRole(['student', 'si
 
     const context = getExamAttemptContext(req, authUser, studentId, examId);
     if (rejectExamAttemptContext(res, context)) return;
+    await ensureExamDetailLoaded(examId, canonicalRealtimeTenant(context.exam?.madrasahId || context.exam?.madrasahSlug || 'default')); // EXAM_DETAIL_ARCHIVE_V1
     if (context.exam?.allowDownloadResult !== true) {
       return res.status(403).json({ success: false, message: "Unduh hasil ujian tidak diaktifkan oleh guru." });
     }
@@ -15533,6 +15620,7 @@ app.post("/api/exam/attempt/start-questions", cbtAsyncEndpoint(async (req, res) 
     return res.status(409).json({ success: false, message: "Session ujian belum aktif. Mulai atau lanjutkan ujian terlebih dahulu." });
   }
 
+  await ensureExamDetailLoaded(eId, canonicalRealtimeTenant(matchedExam?.madrasahId || matchedExam?.madrasahSlug || 'default')); // EXAM_DETAIL_ARCHIVE_V1
   // Poin 6: Kunci urutan soal di server (Never re-shuffle on refresh/reconnect).
   // Legacy attempts may have the sanitized assigned packet persisted without the private master key.
   // Recover the master from the exact assigned packet + server bank before returning resume.
@@ -16032,7 +16120,8 @@ app.post("/api/exam/violation", async (req, res) => {
 
 // Phase 5 Endpoint: Anti-Cheat Violation Audit Feed (GET /api/exams/:examId/violations)
 // Rekap pelanggaran lintas ujian (admin) — untuk laporan kecurangan menyeluruh
-app.get("/api/exam-violations/summary", requireAuth, requireRole(['admin', 'administrator', 'bos', 'superadmin']), (req: any, res) => {
+app.get("/api/exam-violations/summary", requireAuth, requireRole(['admin', 'administrator', 'bos', 'superadmin']), async (req: any, res) => {
+  await ensureAllExamDetailsLoaded(); // EXAM_DETAIL_ARCHIVE_V1
   const rows: any[] = [];
   for (const [vk, list] of Object.entries(examViolationLogs || {})) {
     if (!Array.isArray(list)) continue;
@@ -16053,7 +16142,7 @@ app.get("/api/exam-violations/summary", requireAuth, requireRole(['admin', 'admi
   res.json({ success: true, total: rows.length, recent: rows.slice(0, 100), topStudents: top });
 });
 
-app.get("/api/exams/:examId/violations", requireAuth, requireRole(['teacher', 'guru', 'admin', 'bos', 'superadmin']), (req: any, res) => {
+app.get("/api/exams/:examId/violations", requireAuth, requireRole(['teacher', 'guru', 'admin', 'bos', 'superadmin']), async (req: any, res) => {
   const { examId } = req.params;
   const authUser = req.user || getAuthUser(req);
   const role = String(authUser?.role || '').toLowerCase();
@@ -16064,6 +16153,7 @@ app.get("/api/exams/:examId/violations", requireAuth, requireRole(['teacher', 'g
   if (!exam) {
     return res.status(candidates.length > 1 ? 409 : 404).json({ success: false, message: candidates.length > 1 ? "ID ujian ambigu lintas tenant." : "Ujian tidak ditemukan." });
   }
+  await ensureExamDetailLoaded(String(examId), canonicalRealtimeTenant(exam?.madrasahId || exam?.madrasahSlug || 'default')); // EXAM_DETAIL_ARCHIVE_V1
   const violationKey = resolveExamViolationLogKey(req, examId);
   const list = examViolationLogs[violationKey] || [];
   res.json({
@@ -16238,6 +16328,7 @@ app.get("/api/exams/:examId/monitor", requireAuth, requireRole(['teacher', 'guru
   }
 
   const examTenant = canonicalRealtimeTenant(activeExam.madrasahId || activeExam.madrasahSlug || 'default');
+  await ensureExamDetailLoaded(eId, examTenant); // EXAM_DETAIL_ARCHIVE_V1
   let studentList = getMemoryKeyValue('students') || students || [];
   studentList = studentList.filter((student: any) =>
     canonicalRealtimeTenant(student.madrasahId || student.madrasahSlug || 'default') === examTenant
@@ -16516,6 +16607,200 @@ function collectOrphanExamIdsForTenant(targetTenant: string): string[] {
   return Array.from(orphanIds).filter(Boolean).sort();
 }
 
+// EXAM_DETAIL_ARCHIVE_V1: hot/cold split for finished-exam detail.
+// Heavy per-student detail (answers, assigned questions, master questions,
+// violation logs) for exams that ended at least 7 days ago is kept only as
+// delta rows in SQL and is not loaded into memory at boot. Opening such an
+// exam (Evaluasi, review, correction, reopen, backup) loads its detail back
+// on demand. Grades, completion flags and tab-switch counts stay hot: they
+// are small and the student exam list needs them.
+const EXAM_ARCHIVE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+const EXAM_ARCHIVE_DETAIL_STORES = ['studentExamAnswers', 'studentExamQuestions', 'studentExamMasterQuestions', 'examViolationLogs'];
+
+function examArchiveStoreRef(storeName: string): Record<string, any> {
+  if (storeName === 'studentExamAnswers') return studentExamAnswers;
+  if (storeName === 'studentExamQuestions') return studentExamQuestions;
+  if (storeName === 'studentExamMasterQuestions') return studentExamMasterQuestions;
+  return examViolationLogs;
+}
+
+function examArchiveIdxKey(tenant: any, examId: any): string {
+  return `${canonicalRealtimeTenant(tenant)}::${String(examId)}`;
+}
+
+function examArchiveKeyBelongs(itemKey: string, tenant: string, examId: string, tenantStudentIdSet: Set<string>): boolean {
+  const parsed = parseNamespacedExamStateKey(itemKey);
+  if (parsed) return canonicalRealtimeTenant(parsed.tenant) === tenant && parsed.examId === examId;
+  if (itemKey.endsWith('_' + examId)) {
+    return tenantStudentIdSet.has(itemKey.slice(0, itemKey.length - examId.length - 1));
+  }
+  if (itemKey.startsWith(examId + '_')) {
+    return tenantStudentIdSet.has(itemKey.slice(examId.length + 1));
+  }
+  return false;
+}
+
+function examArchiveTenantStudentSet(tenant: string): Set<string> {
+  return new Set(examCleanupTenantStudentIds(tenant));
+}
+
+function examArchiveStripArchivedFromDbData(dbData: Record<string, any>): number {
+  const entries = Object.values(examArchiveIndex || {}) as any[];
+  if (entries.length === 0) return 0;
+  let stripped = 0;
+  for (const storeName of EXAM_ARCHIVE_DETAIL_STORES) {
+    const store = dbData[storeName];
+    if (!store || typeof store !== 'object') continue;
+    for (const itemKey of Object.keys(store)) {
+      for (const entry of entries) {
+        const tenant = canonicalRealtimeTenant(entry?.tenant);
+        if (examArchiveKeyBelongs(itemKey, tenant, String(entry?.examId || ''), examArchiveTenantStudentSet(tenant))) {
+          delete store[itemKey];
+          stripped++;
+          break;
+        }
+      }
+    }
+  }
+  return stripped;
+}
+
+function examArchiveEligible(exam: any, nowMs: number): boolean {
+  if (!exam || exam.id === undefined || exam.id === null) return false;
+  const schedule = getExamScheduleAccess(exam, nowMs);
+  if (!schedule.endMs || nowMs - schedule.endMs < EXAM_ARCHIVE_AFTER_MS) return false;
+  const tenant = canonicalRealtimeTenant(exam.madrasahId || exam.madrasahSlug || 'default');
+  const examId = String(exam.id);
+  if (examArchiveIndex[examArchiveIdxKey(tenant, examId)]) return false;
+  const set = examArchiveTenantStudentSet(tenant);
+  return !Object.keys(activeExamSessions || {}).some((k) => examArchiveKeyBelongs(k, tenant, examId, set));
+}
+
+async function archiveExamDetail(exam: any): Promise<number> {
+  const tenant = canonicalRealtimeTenant(exam.madrasahId || exam.madrasahSlug || 'default');
+  const examId = String(exam.id);
+  const set = examArchiveTenantStudentSet(tenant);
+  const writes: DeltaBatchWrite[] = [];
+  const collected: { storeName: string; itemKey: string }[] = [];
+  const counts: Record<string, number> = {};
+  for (const storeName of EXAM_ARCHIVE_DETAIL_STORES) {
+    const store = examArchiveStoreRef(storeName);
+    counts[storeName] = 0;
+    for (const itemKey of Object.keys(store || {})) {
+      if (!examArchiveKeyBelongs(itemKey, tenant, examId, set)) continue;
+      writes.push({ storeName, itemKey, value: store[itemKey] });
+      collected.push({ storeName, itemKey });
+      counts[storeName]++;
+    }
+  }
+  if (collected.length === 0) return 0;
+  // Make the delta rows authoritative before dropping the memory copies, so a
+  // stale whole-key base row can never resurrect older values.
+  for (let i = 0; i < writes.length; i += 200) {
+    await saveDeltaBatchDb(writes.slice(i, i + 200));
+  }
+  for (const { storeName, itemKey } of collected) {
+    delete examArchiveStoreRef(storeName)[itemKey];
+    updatePersistedDeltaSnapshot(storeName, itemKey, null);
+  }
+  examArchiveIndex[examArchiveIdxKey(tenant, examId)] = { tenant, examId, archivedAt: Date.now(), counts };
+  await saveData('examArchiveIndex', examArchiveIndex);
+  return collected.length;
+}
+
+const examArchiveLoadInFlight = new Map<string, Promise<boolean>>();
+
+async function ensureExamDetailLoaded(examIdInput: any, tenantInput?: any): Promise<boolean> {
+  const examId = String(examIdInput || '');
+  if (!examId || !pool || isDbQuotaExceeded) return false;
+  const entries = Object.entries(examArchiveIndex || {}).filter(([, entry]: any) =>
+    entry && String(entry.examId) === examId &&
+    (tenantInput === undefined || canonicalRealtimeTenant(entry.tenant) === canonicalRealtimeTenant(tenantInput)));
+  if (entries.length === 0) return false;
+  const flightKey = entries.map(([k]) => k).sort().join('|');
+  const existing = examArchiveLoadInFlight.get(flightKey);
+  if (existing) return existing;
+  const task = (async (): Promise<boolean> => {
+    let loadedAny = false;
+    for (const [idxKey, entry] of entries as any) {
+      const tenant = canonicalRealtimeTenant(entry.tenant);
+      const set = examArchiveTenantStudentSet(tenant);
+      const wantedKeys: { dbKey: string; storeName: string; itemKey: string }[] = [];
+      for (const storeName of EXAM_ARCHIVE_DETAIL_STORES) {
+        const keyRes = await pool.query("SELECT key FROM app_store WHERE key LIKE $1", [`delta::${storeName}::%`]);
+        for (const row of keyRes.rows) {
+          const dbKey = String(row.key);
+          const itemKey = dbKey.substring(`delta::${storeName}::`.length);
+          if (examArchiveKeyBelongs(itemKey, tenant, examId, set)) wantedKeys.push({ dbKey, storeName, itemKey });
+        }
+      }
+      let loaded = 0;
+      for (let i = 0; i < wantedKeys.length; i += 400) {
+        const chunk = wantedKeys.slice(i, i + 400);
+        const valRes = await pool.query("SELECT key, value FROM app_store WHERE key = ANY($1)", [chunk.map((w) => w.dbKey)]);
+        const byDbKey = new Map<string, any>(valRes.rows.map((r: any) => [String(r.key), r.value]));
+        for (const w of chunk) {
+          if (!byDbKey.has(w.dbKey)) continue;
+          examArchiveStoreRef(w.storeName)[w.itemKey] = byDbKey.get(w.dbKey);
+          updatePersistedDeltaSnapshot(w.storeName, w.itemKey, byDbKey.get(w.dbKey));
+          loaded++;
+        }
+      }
+      delete examArchiveIndex[idxKey];
+      loadedAny = true;
+      console.log(`[ExamArchive] Loaded archived detail for exam ${examId} (${loaded} record(s)).`);
+    }
+    if (loadedAny) await saveData('examArchiveIndex', examArchiveIndex);
+    return loadedAny;
+  })();
+  examArchiveLoadInFlight.set(flightKey, task);
+  try {
+    return await task;
+  } finally {
+    examArchiveLoadInFlight.delete(flightKey);
+  }
+}
+
+async function ensureAllExamDetailsLoaded(): Promise<void> {
+  const entries = Object.values(examArchiveIndex || {}) as any[];
+  for (const entry of entries) {
+    await ensureExamDetailLoaded(entry?.examId, entry?.tenant);
+  }
+}
+
+let examArchiverRunning = false;
+
+async function runExamDetailArchiver(reason: string): Promise<void> {
+  if (examArchiverRunning || !pool || isDbQuotaExceeded || isRestoring) return;
+  examArchiverRunning = true;
+  try {
+    const nowMs = Date.now();
+    let archivedExams = 0;
+    let archivedRecords = 0;
+    for (const exam of (exams || [])) {
+      if (!examArchiveEligible(exam, nowMs)) continue;
+      try {
+        const n = await archiveExamDetail(exam);
+        if (n > 0) { archivedExams++; archivedRecords += n; }
+      } catch (e) {
+        console.error('[ExamArchive] archive failed for exam', exam?.id, e);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    if (archivedExams > 0) {
+      console.log(`[ExamArchive] ${reason}: archived ${archivedRecords} record(s) from ${archivedExams} exam(s).`);
+    }
+  } finally {
+    examArchiverRunning = false;
+  }
+}
+
+function scheduleExamDetailArchiver() {
+  const t1 = setTimeout(() => { runExamDetailArchiver('boot').catch(() => {}); }, 60_000);
+  (t1 as any).unref?.();
+  const t2 = setInterval(() => { runExamDetailArchiver('periodic').catch(() => {}); }, 6 * 60 * 60 * 1000);
+  (t2 as any).unref?.();
+}
 async function cleanupExamStateForExam(
   examIdInput: any,
   targetTenantInput: any,
@@ -17005,6 +17290,7 @@ app.post("/api/reopen-student-exam", requireAuth, requireRole(['teacher', 'guru'
   if (rejectExamAttemptContext(res, context)) return;
   const key = resolveExamStateKey(req, studentId, examId);
 
+  await ensureExamDetailLoaded(String(examId), canonicalRealtimeTenant(context.exam?.madrasahId || context.exam?.madrasahSlug || 'default')); // EXAM_DETAIL_ARCHIVE_V1
   const previousSession = activeExamSessions[key] && typeof activeExamSessions[key] === 'object' ? activeExamSessions[key] : null;
   const hasAttempt = Boolean(previousSession || completedExams[key] || forceFinishedExams[key] ||
     (studentExamAnswers[key] && Object.keys(studentExamAnswers[key]).length > 0) ||
@@ -18813,6 +19099,7 @@ app.post("/api/gemini/auto-koreksi", requireAuth, requireRole(['teacher', 'guru'
     if (!ex) return res.status(404).json({ success: false, message: "Jadwal ujian tidak ditemukan pada tenant yang diizinkan." });
 
     const examTenant = canonicalRealtimeTenant(ex?.madrasahId || ex?.madrasahSlug || 'default');
+    await ensureExamDetailLoaded(String(examId), examTenant); // EXAM_DETAIL_ARCHIVE_V1
     const allowedClassIds = Array.isArray(ex.classes)
       ? new Set(ex.classes.map((value: any) => String(value)))
       : new Set<string>();
@@ -23129,6 +23416,7 @@ app.delete("/api/exams/:id", requireAuth, requireRole(['teacher', 'guru', 'admin
   const examId = String(resolved.item?.id || id);
   const examTenant = canonicalRealtimeTenant(resolved.item?.madrasahId || resolved.item?.madrasahSlug || getRequestMadrasahId(req) || 'default');
   const sameIdCount = (exams || []).filter((exam: any) => String(exam?.id || '') === examId).length;
+  await ensureExamDetailLoaded(examId, examTenant); // EXAM_DETAIL_ARCHIVE_V1
   let cleanupSummary;
   try {
     cleanupSummary = await cleanupExamStateForExam(examId, examTenant, {
@@ -24558,7 +24846,8 @@ app.post("/api/admin/reset-student-passwords-bulk", requireAuth, requireRole(['a
 });
 
 // System Backup & Restore API
-app.get("/api/system/backup", requireAuth, requireRole(['admin', 'administrator', 'bos', 'superadmin']), (req: any, res) => {
+app.get("/api/system/backup", requireAuth, requireRole(['admin', 'administrator', 'bos', 'superadmin']), async (req: any, res) => {
+  await ensureAllExamDetailsLoaded(); // EXAM_DETAIL_ARCHIVE_V1
   const backupStudents = (filterByMadrasah(students, req) || []).map((student: any) =>
     sanitizeStudentForClient(student, false)
   );
