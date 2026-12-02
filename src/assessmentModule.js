@@ -7,7 +7,7 @@ function assessmentDecodeLegacyEntities(value) {
     // aslinya sebelum di-escape ulang untuk tampilan.
     let text = String(value === undefined || value === null ? '' : value);
     if (!text || !/&(?:amp|lt|gt|quot|apos|#0*39|#x0*27);/i.test(text)) return text;
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 6; pass++) { // QB_ENTITY_DECODE_V1: sampai stabil (teks bisa ter-escape berlapis)
         const next = text
             .replace(/&amp;/gi, '&')
             .replace(/&lt;/gi, '<')
