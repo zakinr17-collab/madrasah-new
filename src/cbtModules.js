@@ -2074,6 +2074,9 @@ function renderGradesModule(container) {
                             <button type="button" onclick="openAddGradeColumnModal()" class="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-xl text-xs font-semibold border border-emerald-200 transition flex items-center space-x-1 cursor-pointer">
                                 <i class="fa-solid fa-plus"></i><span>Tambah Kolom Nilai</span>
                             </button>
+                            <button type="button" onclick="openGradeImportExcelModal()" class="px-3 py-1.5 bg-teal-50 hover:bg-teal-100 text-teal-700 rounded-xl text-xs font-semibold border border-teal-200 transition flex items-center space-x-1 cursor-pointer">
+                                <i class="fa-solid fa-file-excel"></i><span>Import Excel</span>
+                            </button>
                         </div>
                         <div class="flex items-center space-x-2">
                             <button type="button" onclick="openERaportModal()" class="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl text-xs font-bold shadow transition flex items-center space-x-1 cursor-pointer">
@@ -2332,6 +2335,486 @@ async function saveAllMatrixGrades() {
     }
 
     showToast(`Berhasil menyimpan ${payloadList.length} data nilai siswa!`, 'success');
+}
+
+// GRADE_IMPORT_EXCEL_V1 — Import nilai dari file Excel ke kolom Nilai Harian.
+// File bebas (bukan template baku): cukup ada kolom nama + kolom nilai angka.
+// Nama dicocokkan per kelas; yang tidak cocok/kembar dipilih manual di pratinjau.
+function gradeImportNormKey(s) {
+    return String(s || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+}
+function gradeImportLooseKey(s) {
+    return gradeImportNormKey(s).replace(/ /g, '');
+}
+function gradeImportParseScore(v) {
+    if (v === null || v === undefined || String(v).trim() === '') return null;
+    const n = Number(String(v).trim().replace(',', '.'));
+    return isNaN(n) ? null : Math.round(n);
+}
+function gradeImportDetectColumns(aoa) {
+    const rows = Array.isArray(aoa) ? aoa : [];
+    let headerIdx = -1, nama = -1, nilai = -1, kelas = -1;
+    for (let i = 0; i < Math.min(rows.length, 20); i++) {
+        const row = rows[i] || [];
+        let nIdx = -1, vIdx = -1, hIdx = -1, kIdx = -1;
+        row.forEach((c, j) => {
+            const t = String(c || '').trim();
+            if (!t) return;
+            if (nIdx < 0 && /nama/i.test(t)) nIdx = j;
+            if (hIdx < 0 && /hasil/i.test(t)) hIdx = j;
+            if (vIdx < 0 && /nilai|score/i.test(t)) vIdx = j;
+            if (kIdx < 0 && /kelas/i.test(t)) kIdx = j;
+        });
+        if (nIdx >= 0 && (vIdx >= 0 || hIdx >= 0)) {
+            headerIdx = i; nama = nIdx; nilai = hIdx >= 0 ? hIdx : vIdx; kelas = kIdx;
+            break;
+        }
+    }
+    if (headerIdx < 0) {
+        // Tanpa baris judul yang dikenali: pakai baris pertama berisi >= 2 sel
+        // sebagai acuan label, tebak kolom nama = sel teks pertama, nilai = sel angka pertama.
+        headerIdx = rows.findIndex(r => (r || []).filter(c => c !== null && c !== undefined && String(c).trim() !== '').length >= 2);
+        if (headerIdx < 0) headerIdx = 0;
+        const probe = rows.slice(headerIdx, headerIdx + 8);
+        const width = Math.max(0, ...rows.map(r => (r || []).length));
+        for (let j = 0; j < width && nama < 0; j++) {
+            if (probe.some(r => r && typeof r[j] === 'string' && /[A-Za-z]{3,}/.test(r[j]))) nama = j;
+        }
+        for (let j = 0; j < width && nilai < 0; j++) {
+            if (j !== nama && probe.some(r => r && gradeImportParseScore(r[j]) !== null)) nilai = j;
+        }
+        if (nama < 0) nama = 0;
+        if (nilai < 0) nilai = nama === 0 ? 1 : 0;
+        headerIdx = headerIdx - 1; // baris acuan ikut diproses sebagai data
+    }
+    const headerRow = rows[headerIdx] || [];
+    const width = Math.max(0, ...rows.map(r => (r || []).length));
+    const labels = [];
+    for (let j = 0; j < width; j++) {
+        const t = headerRow[j] !== null && headerRow[j] !== undefined ? String(headerRow[j]).trim() : '';
+        labels.push(t || ('Kolom ' + String.fromCharCode(65 + j)));
+    }
+    return { headerIdx, nama, nilai, kelas, labels };
+}
+function gradeImportExtractRows(aoa, headerIdx, cols) {
+    const rows = Array.isArray(aoa) ? aoa : [];
+    const headerNamaLabel = gradeImportNormKey((rows[headerIdx] || [])[cols.nama]);
+    const out = [];
+    let lastKelas = '';
+    for (let i = headerIdx + 1; i < rows.length; i++) {
+        const row = rows[i] || [];
+        const nama = String(row[cols.nama] === null || row[cols.nama] === undefined ? '' : row[cols.nama]).trim();
+        if (!nama) continue;
+        const nk = gradeImportNormKey(nama);
+        if (nk === headerNamaLabel || nk === 'NAMA' || nk === 'NAMA SISWA' || nk === 'NAMA MURID') continue; // baris judul berulang
+        if (cols.kelas >= 0) {
+            const k = String(row[cols.kelas] === null || row[cols.kelas] === undefined ? '' : row[cols.kelas]).trim();
+            if (k) lastKelas = k;
+        }
+        out.push({ nama, nilaiRaw: row[cols.nilai], kelasLabel: lastKelas, srcRow: i + 1 });
+    }
+    return out;
+}
+function gradeImportMatchClass(label, classes) {
+    const lk = gradeImportNormKey(label);
+    if (!lk) return null;
+    const list = classes || [];
+    let hit = list.find(c => gradeImportNormKey(c.name) === lk || String(c.id) === String(label));
+    if (!hit) hit = list.find(c => gradeImportLooseKey(c.name) === gradeImportLooseKey(label));
+    return hit || null;
+}
+function gradeImportMatchStudent(nama, students) {
+    const list = students || [];
+    const nk = gradeImportNormKey(nama);
+    const exact = list.filter(s => gradeImportNormKey(s.name) === nk);
+    if (exact.length === 1) return { status: 'exact', student: exact[0] };
+    if (exact.length > 1) return { status: 'ambiguous', student: null };
+    const lk = gradeImportLooseKey(nama);
+    const loose = list.filter(s => gradeImportLooseKey(s.name) === lk);
+    if (loose.length === 1) return { status: 'loose', student: loose[0] };
+    if (loose.length > 1) return { status: 'ambiguous', student: null };
+    return { status: 'none', student: null };
+}
+function gradeImportExistingScore(classId, student, subjectName, category) {
+    const g = (appState.grades || []).find(x =>
+        String(x.classId) === String(classId) &&
+        (String(x.studentId) === String(student.id) || (student.nis && String(x.studentId) === String(student.nis))) &&
+        String(x.subjectName || '').trim().toLowerCase() === String(subjectName || '').trim().toLowerCase() &&
+        String(x.category || '').trim().toLowerCase() === String(category || '').trim().toLowerCase());
+    return g && g.score !== null && g.score !== undefined ? g.score : null;
+}
+
+function openGradeImportExcelModal() {
+    const modal = document.getElementById('modal-container');
+    if (!modal) return;
+    window._gradeImportWb = null;
+    window._gradeImportAoa = null;
+    window._gradeImportState = null;
+    const subjectNames = Array.from(new Set([
+        ...(appState.subjects || []).map(s => s.name),
+        ...(appState.grades || []).map(g => g.subjectName).filter(Boolean)
+    ]));
+    const activeSubject = appState.activeGradeSubject && appState.activeGradeSubject !== 'ALL' ? appState.activeGradeSubject : (subjectNames[0] || '');
+    const activeClassId = appState.activeGradeClassId || '';
+    modal.innerHTML = `
+        <div class="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/60 backdrop-blur-sm p-2 sm:p-4 overflow-y-auto">
+            <div class="bg-white w-full max-w-3xl rounded-3xl shadow-2xl overflow-hidden border border-slate-100 my-auto">
+                <div class="p-5 bg-gradient-to-r from-teal-600 to-teal-700 text-white flex items-center justify-between">
+                    <div class="flex items-center space-x-3">
+                        <div class="w-10 h-10 bg-white/20 rounded-2xl flex items-center justify-center text-xl">
+                            <i class="fa-solid fa-file-excel"></i>
+                        </div>
+                        <div>
+                            <h3 class="font-bold text-base">Import Nilai dari Excel</h3>
+                            <p class="text-xs text-teal-100">Masukkan nilai dari file Excel ke kolom Nilai Harian, dicocokkan per nama siswa</p>
+                        </div>
+                    </div>
+                    <button type="button" onclick="document.getElementById('modal-container').innerHTML=''" class="text-white/80 hover:text-white text-lg cursor-pointer">
+                        <i class="fa-solid fa-xmark"></i>
+                    </button>
+                </div>
+                <div class="p-5 space-y-4 max-h-[78vh] overflow-y-auto">
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                            <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Mata Pelajaran</label>
+                            <input type="text" id="gi-subject" list="gi-subject-list" value="${qbEscapeHtml(activeSubject)}" placeholder="Contoh: Akidah Akhlak" oninput="gradeImportRenderPreview()" class="w-full px-3 py-2 bg-slate-50 border rounded-xl text-sm font-semibold"/>
+                            <datalist id="gi-subject-list">${subjectNames.map(s => `<option value="${qbEscapeHtml(s)}"></option>`).join('')}</datalist>
+                        </div>
+                        <div>
+                            <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Nama Kolom Nilai Harian</label>
+                            <input type="text" id="gi-category" value="AM" placeholder="Contoh: AM, Harian 3" oninput="gradeImportRenderPreview()" class="w-full px-3 py-2 bg-slate-50 border rounded-xl text-sm font-semibold"/>
+                        </div>
+                        <div>
+                            <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">File Excel</label>
+                            <input type="file" id="gi-file" accept=".xlsx,.xls,.csv" onchange="gradeImportExcelFileChosen(this)" class="w-full px-3 py-2 bg-slate-50 border rounded-xl text-sm"/>
+                        </div>
+                    </div>
+                    <div id="gi-mapping" class="hidden">
+                        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                            <div>
+                                <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Sheet</label>
+                                <select id="gi-sheet" onchange="gradeImportExcelSheetChosen()" class="w-full px-3 py-2 bg-slate-50 border rounded-xl text-sm font-semibold"></select>
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Kolom Nama</label>
+                                <select id="gi-col-nama" onchange="gradeImportRenderPreview()" class="w-full px-3 py-2 bg-slate-50 border rounded-xl text-sm font-semibold"></select>
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Kolom Nilai</label>
+                                <select id="gi-col-nilai" onchange="gradeImportRenderPreview()" class="w-full px-3 py-2 bg-slate-50 border rounded-xl text-sm font-semibold"></select>
+                            </div>
+                            <div>
+                                <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Kolom Kelas</label>
+                                <select id="gi-col-kelas" onchange="gradeImportRenderPreview()" class="w-full px-3 py-2 bg-slate-50 border rounded-xl text-sm font-semibold"></select>
+                            </div>
+                        </div>
+                        <div id="gi-target-class-wrap" class="hidden mt-3">
+                            <label class="block text-[11px] font-semibold uppercase text-slate-500 mb-1">Kelas Tujuan (file tanpa kolom kelas)</label>
+                            <select id="gi-target-class" onchange="gradeImportRenderPreview()" class="w-full px-3 py-2 bg-slate-50 border rounded-xl text-sm font-semibold">
+                                ${(appState.classes || []).map(c => `<option value="${c.id}" ${String(activeClassId) === String(c.id) ? 'selected' : ''}>${qbEscapeHtml(c.name)}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+                    <div id="gi-preview"></div>
+                </div>
+                <div class="p-4 bg-slate-50 border-t flex flex-wrap justify-between items-center gap-2">
+                    <span id="gi-summary" class="text-xs text-slate-500">Pilih file Excel untuk mulai. File cukup berisi kolom nama dan kolom nilai.</span>
+                    <div class="flex space-x-2">
+                        <button type="button" onclick="document.getElementById('modal-container').innerHTML=''" class="px-4 py-2 bg-slate-100 hover:bg-slate-200 rounded-xl text-xs font-semibold cursor-pointer">Batal</button>
+                        <button type="button" id="gi-save-btn" onclick="gradeImportSave()" disabled class="px-5 py-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold shadow cursor-pointer">Simpan Nilai</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function gradeImportExcelFileChosen(input) {
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    if (typeof XLSX === 'undefined') {
+        showToast('Pembaca Excel belum siap, muat ulang halaman lalu coba lagi.', 'error');
+        return;
+    }
+    const reader = new FileReader();
+    reader.onload = function(evt) {
+        try {
+            const data = new Uint8Array(evt.target.result);
+            const wb = XLSX.read(data, { type: 'array' });
+            window._gradeImportWb = wb;
+            const sheetSel = document.getElementById('gi-sheet');
+            const names = wb.SheetNames.filter(n => {
+                const ws = wb.Sheets[n];
+                return ws && XLSX.utils.sheet_to_json(ws, { header: 1 }).some(r => (r || []).some(c => c !== null && c !== undefined && String(c).trim() !== ''));
+            });
+            sheetSel.innerHTML = (names.length ? names : wb.SheetNames).map(n => `<option value="${qbEscapeHtml(n)}">${qbEscapeHtml(n)}</option>`).join('');
+            document.getElementById('gi-mapping').classList.remove('hidden');
+            gradeImportExcelSheetChosen();
+        } catch (e) {
+            showToast('File tidak bisa dibaca. Pastikan formatnya .xlsx, .xls, atau .csv.', 'error');
+        }
+    };
+    reader.readAsArrayBuffer(file);
+}
+
+function gradeImportExcelSheetChosen() {
+    const wb = window._gradeImportWb;
+    if (!wb) return;
+    const sheetName = document.getElementById('gi-sheet').value || wb.SheetNames[0];
+    const ws = wb.Sheets[sheetName];
+    const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null });
+    window._gradeImportAoa = aoa;
+    const det = gradeImportDetectColumns(aoa);
+    window._gradeImportDet = det;
+    const fill = (id, sel, allowNone) => {
+        const el = document.getElementById(id);
+        el.innerHTML = (allowNone ? '<option value="-1">(tidak ada)</option>' : '') +
+            det.labels.map((l, j) => `<option value="${j}" ${j === sel ? 'selected' : ''}>${qbEscapeHtml(l)}</option>`).join('');
+    };
+    fill('gi-col-nama', det.nama, false);
+    fill('gi-col-nilai', det.nilai, false);
+    fill('gi-col-kelas', det.kelas, true);
+    gradeImportRenderPreview();
+}
+
+function gradeImportRenderPreview() {
+    const aoa = window._gradeImportAoa;
+    const det = window._gradeImportDet;
+    const previewEl = document.getElementById('gi-preview');
+    const summaryEl = document.getElementById('gi-summary');
+    const saveBtn = document.getElementById('gi-save-btn');
+    if (!aoa || !det || !previewEl) return;
+    const cols = {
+        nama: Number(document.getElementById('gi-col-nama').value),
+        nilai: Number(document.getElementById('gi-col-nilai').value),
+        kelas: Number(document.getElementById('gi-col-kelas').value)
+    };
+    const targetWrap = document.getElementById('gi-target-class-wrap');
+    if (targetWrap) targetWrap.classList.toggle('hidden', cols.kelas >= 0);
+    const subjectName = (document.getElementById('gi-subject').value || '').trim();
+    const category = (document.getElementById('gi-category').value || '').trim();
+    const rawRows = gradeImportExtractRows(aoa, det.headerIdx, cols);
+    const classes = appState.classes || [];
+    const targetClassId = cols.kelas < 0 ? (document.getElementById('gi-target-class')?.value || '') : '';
+
+    const stateRows = rawRows.map((r, idx) => {
+        const cls = cols.kelas >= 0 ? gradeImportMatchClass(r.kelasLabel, classes) : classes.find(c => String(c.id) === String(targetClassId));
+        const students = cls ? (appState.students || []).filter(s => String(s.classId || s.class_id) === String(cls.id)) : [];
+        const m = cls ? gradeImportMatchStudent(r.nama, students) : { status: 'none', student: null };
+        return {
+            idx, nama: r.nama, kelasLabel: r.kelasLabel, score: gradeImportParseScore(r.nilaiRaw),
+            classId: cls ? String(cls.id) : '', className: cls ? cls.name : '',
+            studentId: m.student ? String(m.student.id) : '', status: m.status, students
+        };
+    });
+    window._gradeImportState = { rows: stateRows, subjectName, category };
+
+    if (!stateRows.length) {
+        previewEl.innerHTML = '<div class="p-4 text-center text-xs text-slate-400 bg-slate-50 rounded-xl border border-dashed">Tidak ada baris data terbaca. Periksa pilihan sheet dan kolom nama.</div>';
+        summaryEl.textContent = 'Tidak ada data terbaca dari file ini.';
+        saveBtn.disabled = true;
+        return;
+    }
+
+    const groups = new Map();
+    stateRows.forEach(r => {
+        const key = r.classId || ('label:' + r.kelasLabel);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(r);
+    });
+
+    let html = '';
+    groups.forEach((rows, key) => {
+        const first = rows[0];
+        const classOptions = classes.map(c => `<option value="${c.id}" ${String(first.classId) === String(c.id) ? 'selected' : ''}>${qbEscapeHtml(c.name)}</option>`).join('');
+        html += `<div class="border border-slate-100 rounded-2xl overflow-hidden">
+            <div class="px-3 py-2 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-bold text-slate-700">Kelas di file: ${qbEscapeHtml(first.kelasLabel || '(tanpa kolom kelas)')} — ${rows.length} siswa</span>
+                <select onchange="gradeImportGroupClassChange('${key.replace(/'/g, "\\'")}', this.value)" class="px-2 py-1 bg-white border rounded-lg text-xs font-semibold">${classOptions}</select>
+            </div>
+            <div class="overflow-auto max-h-[300px]"><table class="w-full text-left text-xs">
+                <thead><tr class="bg-white text-slate-500 uppercase"><th class="p-2">Nama di Excel</th><th class="p-2">Siswa</th><th class="p-2 text-center">Nilai Lama</th><th class="p-2 text-center">Nilai Baru</th></tr></thead>
+                <tbody>${rows.map(r => gradeImportRowHtml(r, subjectName, category)).join('')}</tbody>
+            </table></div></div>`;
+    });
+    previewEl.innerHTML = '<div class="space-y-3">' + html + '</div>';
+    gradeImportUpdateSummary();
+}
+
+function gradeImportRowHtml(r, subjectName, category) {
+    const student = r.students.find(s => String(s.id) === String(r.studentId));
+    const oldScore = student ? gradeImportExistingScore(r.classId, student, subjectName, category) : null;
+    const needsPick = !r.studentId;
+    const studentCell = needsPick
+        ? `<select onchange="gradeImportRowStudentChange(${r.idx}, this.value)" class="w-full px-2 py-1 bg-amber-50 border border-amber-200 rounded-lg text-xs font-semibold">
+               <option value="">— pilih siswa / lewati —</option>
+               ${r.students.map(s => `<option value="${s.id}">${qbEscapeHtml(s.name)}</option>`).join('')}
+           </select>
+           <span class="block text-[10px] text-amber-600 mt-0.5">${r.status === 'ambiguous' ? 'Nama kembar di kelas ini, pilih yang benar.' : 'Nama tidak ditemukan di kelas ini.'}</span>`
+        : `<span class="font-semibold text-slate-700">${qbEscapeHtml(student ? student.name : '')}</span>${r.status === 'loose' ? '<span class="block text-[10px] text-slate-400">cocok setelah spasi/tanda baca diabaikan</span>' : ''}`;
+    const scoreCell = r.score === null
+        ? '<span class="text-slate-400">tanpa nilai — dilewati</span>'
+        : `<span class="font-bold ${r.score > 100 ? 'text-amber-600' : 'text-teal-700'}">${r.score}</span>${r.score > 100 ? '<span class="block text-[10px] text-amber-600">di atas 100, periksa kolom nilai</span>' : ''}`;
+    return `<tr class="border-t border-slate-50" id="gi-row-${r.idx}">
+        <td class="p-2 font-medium text-slate-800">${qbEscapeHtml(r.nama)}</td>
+        <td class="p-2">${studentCell}</td>
+        <td class="p-2 text-center text-slate-500">${oldScore === null ? '—' : oldScore}</td>
+        <td class="p-2 text-center">${scoreCell}</td>
+    </tr>`;
+}
+
+function gradeImportRowStudentChange(idx, studentId) {
+    const st = window._gradeImportState;
+    if (!st) return;
+    const r = st.rows.find(x => x.idx === idx);
+    if (!r) return;
+    r.studentId = studentId ? String(studentId) : '';
+    const tr = document.getElementById('gi-row-' + idx);
+    if (tr) {
+        const tmp = document.createElement('tbody');
+        tmp.innerHTML = gradeImportRowHtml(r, st.subjectName, st.category);
+        tr.replaceWith(tmp.firstChild);
+    }
+    gradeImportUpdateSummary();
+}
+
+function gradeImportGroupClassChange(key, classId) {
+    const st = window._gradeImportState;
+    if (!st) return;
+    const cls = (appState.classes || []).find(c => String(c.id) === String(classId));
+    st.rows.forEach(r => {
+        const rKey = r.classId || ('label:' + r.kelasLabel);
+        if (rKey !== key) return;
+        r.classId = cls ? String(cls.id) : '';
+        r.className = cls ? cls.name : '';
+        r.students = cls ? (appState.students || []).filter(s => String(s.classId || s.class_id) === String(cls.id)) : [];
+        const m = gradeImportMatchStudent(r.nama, r.students);
+        r.studentId = m.student ? String(m.student.id) : '';
+        r.status = m.status;
+    });
+    gradeImportRenderPreviewKeepState();
+}
+
+function gradeImportRenderPreviewKeepState() {
+    // Render ulang pratinjau dari state saat ini (setelah ganti kelas tujuan per grup).
+    const st = window._gradeImportState;
+    const previewEl = document.getElementById('gi-preview');
+    if (!st || !previewEl) return;
+    const groups = new Map();
+    st.rows.forEach(r => {
+        const key = r.classId || ('label:' + r.kelasLabel);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(r);
+    });
+    const classes = appState.classes || [];
+    let html = '';
+    groups.forEach((rows, key) => {
+        const first = rows[0];
+        const classOptions = classes.map(c => `<option value="${c.id}" ${String(first.classId) === String(c.id) ? 'selected' : ''}>${qbEscapeHtml(c.name)}</option>`).join('');
+        html += `<div class="border border-slate-100 rounded-2xl overflow-hidden">
+            <div class="px-3 py-2 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-bold text-slate-700">Kelas di file: ${qbEscapeHtml(first.kelasLabel || '(tanpa kolom kelas)')} — ${rows.length} siswa</span>
+                <select onchange="gradeImportGroupClassChange('${key.replace(/'/g, "\\'")}', this.value)" class="px-2 py-1 bg-white border rounded-lg text-xs font-semibold">${classOptions}</select>
+            </div>
+            <div class="overflow-auto max-h-[300px]"><table class="w-full text-left text-xs">
+                <thead><tr class="bg-white text-slate-500 uppercase"><th class="p-2">Nama di Excel</th><th class="p-2">Siswa</th><th class="p-2 text-center">Nilai Lama</th><th class="p-2 text-center">Nilai Baru</th></tr></thead>
+                <tbody>${rows.map(r => gradeImportRowHtml(r, st.subjectName, st.category)).join('')}</tbody>
+            </table></div></div>`;
+    });
+    previewEl.innerHTML = '<div class="space-y-3">' + html + '</div>';
+    gradeImportUpdateSummary();
+}
+
+function gradeImportUpdateSummary() {
+    const st = window._gradeImportState;
+    const summaryEl = document.getElementById('gi-summary');
+    const saveBtn = document.getElementById('gi-save-btn');
+    if (!st || !summaryEl || !saveBtn) return;
+    const ready = st.rows.filter(r => r.studentId && r.score !== null).length;
+    const noScore = st.rows.filter(r => r.score === null).length;
+    const unpicked = st.rows.filter(r => !r.studentId && r.score !== null).length;
+    summaryEl.textContent = `${ready} nilai siap disimpan` + (unpicked ? `, ${unpicked} nama belum dipasangkan` : '') + (noScore ? `, ${noScore} tanpa nilai dilewati` : '') + '.';
+    saveBtn.disabled = ready === 0;
+}
+
+async function gradeImportSave() {
+    const st = window._gradeImportState;
+    if (!st) return;
+    const subjectName = (document.getElementById('gi-subject').value || '').trim();
+    const category = (document.getElementById('gi-category').value || '').trim();
+    if (!subjectName) { showToast('Mata pelajaran tidak boleh kosong!', 'error'); return; }
+    if (!category) { showToast('Nama kolom nilai tidak boleh kosong!', 'error'); return; }
+    const ready = st.rows.filter(r => r.studentId && r.score !== null && r.classId);
+    if (!ready.length) { showToast('Belum ada nilai yang siap disimpan.', 'warning'); return; }
+
+    if (!appState.grades) appState.grades = JSON.parse(localStorage.getItem('madrasah_grades') || '[]');
+    if (!appState.gradeCategories) appState.gradeCategories = JSON.parse(localStorage.getItem('madrasah_gradeCategories') || localStorage.getItem('madrasah_grade_categories') || '["Harian 1"]');
+    if (!appState.gradeCategories.some(c => String(c).toLowerCase() === category.toLowerCase())) {
+        appState.gradeCategories.push(category);
+        safeSetLocalStorage('madrasah_gradeCategories', appState.gradeCategories);
+        safeSetLocalStorage('madrasah_grade_categories', appState.gradeCategories);
+        if (typeof saveState === 'function') saveState('gradeCategories');
+        try {
+            await fetch('/api/grade-categories', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ category, gradeCategories: appState.gradeCategories })
+            });
+        } catch (e) {}
+    }
+    if (!appState.customGradeColumns) appState.customGradeColumns = {};
+
+    const payloadItems = [];
+    ready.forEach(r => {
+        const student = r.students.find(s => String(s.id) === String(r.studentId));
+        if (!student) return;
+        const activeKey = String(r.classId) + '_' + String(subjectName);
+        if (!appState.customGradeColumns[activeKey]) appState.customGradeColumns[activeKey] = [];
+        if (!appState.customGradeColumns[activeKey].some(c => String(c).toLowerCase() === category.toLowerCase())) {
+            appState.customGradeColumns[activeKey].push(category);
+        }
+        const existingIdx = appState.grades.findIndex(g =>
+            String(g.classId) === String(r.classId) &&
+            (String(g.studentId) === String(student.id) || (student.nis && String(g.studentId) === String(student.nis))) &&
+            String(g.subjectName || '').trim().toLowerCase() === subjectName.toLowerCase() &&
+            String(g.category || '').trim().toLowerCase() === category.toLowerCase());
+        const gradeObj = {
+            id: existingIdx >= 0 ? appState.grades[existingIdx].id : ('GRD_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6)),
+            classId: String(r.classId),
+            studentId: String(student.id),
+            studentName: student.name,
+            className: r.className,
+            subjectName,
+            category,
+            score: r.score
+        };
+        if (existingIdx >= 0) appState.grades[existingIdx] = gradeObj;
+        else appState.grades.push(gradeObj);
+        payloadItems.push(gradeObj);
+    });
+    safeSetLocalStorage('madrasah_customGradeColumns', appState.customGradeColumns);
+    if (typeof saveState === 'function') saveState('customGradeColumns');
+    safeSetLocalStorage('madrasah_grades', appState.grades);
+    if (typeof saveState === 'function') saveState('grades');
+
+    let serverOk = false;
+    try {
+        const resp = await fetch('/api/grades', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payloadItems)
+        });
+        serverOk = resp.ok;
+    } catch (e) {}
+
+    const skipped = st.rows.length - payloadItems.length;
+    appState.activeGradeClassId = String(ready[0].classId);
+    appState.activeGradeSubject = subjectName;
+    safeSetLocalStorage('madrasah_activeGradeClassId', appState.activeGradeClassId);
+    safeSetLocalStorage('madrasah_activeGradeSubject', subjectName);
+    document.getElementById('modal-container').innerHTML = '';
+    showToast(`Berhasil mengimpor ${payloadItems.length} nilai ke kolom "${category}" (${subjectName})${skipped ? `, ${skipped} baris dilewati` : ''}${serverOk ? '' : ' — tersimpan lokal, server belum terkonfirmasi'}.`, serverOk ? 'success' : 'warning');
+    renderGradesModule(document.getElementById('view-container'));
 }
 
 function openAddGradeColumnModal() {
