@@ -5773,6 +5773,12 @@ async function startStudentExam(examId) {
                             return;
                         }
 
+                        // CBT_RESET_EXIT_V1: pengawas me-reset attempt ini.
+                        if (data.sessionReset) {
+                            handleCbtSessionReset();
+                            return;
+                        }
+
                         // Server-authoritative timer synchronization
                         if (data.remainingTime !== null && data.remainingTime !== undefined) {
                             const diff = Math.abs(data.remainingTime - activeExamSession.timeLeft);
@@ -6290,6 +6296,65 @@ function handleCbtSessionTakenOver() {
     showToast('Ujian ini dibuka di perangkat lain. Sesi di perangkat ini dihentikan.', 'error');
 }
 
+// CBT_RESET_EXIT_V1: pengawas me-reset attempt ini — keluarkan siswa dari tab
+// soal dan bersihkan sisa attempt lokal supaya mulai lagi dari bersih.
+function handleCbtSessionReset() {
+    if (window._cbtResetHandled) return;
+    window._cbtResetHandled = true;
+    const sess = activeExamSession;
+    const st = appState.currentUser && appState.currentUser.id ? appState.currentUser : (appState.students[0] || {});
+    const examId = sess?.exam?.id;
+    const key = String(st.id) + '_' + String(examId);
+    try {
+        const cleaned = getPendingOfflineQueue().filter(item =>
+            !(String(item?.studentId) === String(st.id) && String(item?.examId) === String(examId))
+        );
+        setPendingOfflineQueue(cleaned);
+        window._pendingOfflineAnswers = cleaned;
+    } catch (e) {}
+    try {
+        if (appState.activeExamSessions) { delete appState.activeExamSessions[key]; safeSetStorage('madrasah_active_exam_sessions', appState.activeExamSessions); }
+        if (appState.studentExamAnswers) { delete appState.studentExamAnswers[key]; safeSetStorage('madrasah_student_exam_answers', appState.studentExamAnswers); }
+        if (appState.studentExamQuestions) { delete appState.studentExamQuestions[key]; safeSetStorage('madrasah_student_exam_questions', appState.studentExamQuestions); }
+        if (appState.studentExamGrades) { delete appState.studentExamGrades[key]; safeSetStorage('madrasah_student_exam_grades', appState.studentExamGrades); }
+        if (appState.completedExams) { delete appState.completedExams[key]; safeSetStorage('madrasah_completed_exams', appState.completedExams); }
+    } catch (e) {}
+    if (window.__examTimerInterval) { clearInterval(window.__examTimerInterval); window.__examTimerInterval = null; }
+    if (window.__studentWebcamStream) {
+        if (window.stopCameraStreamTrack) window.stopCameraStreamTrack(window.__studentWebcamStream);
+        else { try { window.__studentWebcamStream.getTracks().forEach(t => t.stop()); } catch (e) {} }
+        window.__studentWebcamStream = null;
+    }
+    try { stopStudentLiveKit(); } catch (e) {}
+    const pipContainer = document.getElementById('student-pip-container');
+    if (pipContainer) pipContainer.remove();
+    exitCbtFullscreen();
+    activeExamSession = null;
+    const sidebar = document.getElementById('sidebar');
+    const header = document.querySelector('header');
+    if (sidebar) sidebar.style.display = '';
+    if (header) header.style.display = '';
+    const modal = document.getElementById('modal-container');
+    if (modal) {
+        modal.innerHTML = `
+            <div class="fixed inset-0 z-[999] flex items-center justify-center bg-slate-900/80 backdrop-blur-md p-4">
+                <div class="bg-white w-full max-w-md rounded-3xl shadow-2xl p-6 text-center space-y-4 border-2 border-rose-400">
+                    <div class="w-16 h-16 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center mx-auto text-3xl">
+                        <i class="fa-solid fa-rotate-left"></i>
+                    </div>
+                    <h3 class="font-bold text-slate-900 text-lg">Ujian Di-reset Pengawas</h3>
+                    <p class="text-xs text-slate-600 leading-relaxed">
+                        Percobaan ujian Anda telah di-reset oleh pengawas, sehingga sesi ini dihentikan dan jawaban pada percobaan ini tidak disimpan.
+                        Silakan mulai lagi dari daftar ujian.
+                    </p>
+                    <button type="button" onclick="document.getElementById('modal-container').innerHTML=''; window._cbtResetHandled=false; renderStudentCBTList(document.getElementById('view-container')); if (window.updateGlobalBackBar) window.updateGlobalBackBar();" class="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-2xl text-xs shadow cursor-pointer">Kembali ke Daftar Ujian</button>
+                </div>
+            </div>
+        `;
+    }
+    showToast('Ujian Anda telah di-reset oleh pengawas.', 'error');
+}
+
 function renderActiveExamScreen() {
     const container = document.getElementById('view-container');
     const sess = activeExamSession;
@@ -6688,6 +6753,12 @@ window.flushPendingOfflineAnswers = async function() {
                 handleCbtSessionTakenOver();
                 continue;
             }
+            if (data && data.code === 'SESSION_NOT_ACTIVE') {
+                // CBT_RESET_EXIT_V1: attempt di-reset pengawas — buang antrean
+                // jawaban attempt ini dan keluarkan siswa dari tab soal.
+                handleCbtSessionReset();
+                continue;
+            }
             if (!res.ok || !data.success) throw new Error(data.message || 'Sync failed');
 
             const key = String(item.studentId) + '_' + String(item.examId);
@@ -6912,6 +6983,11 @@ async function submitExamFinal() {
                 if (confirmed.completed) {
                     res = { success: true, grade: confirmed.grade, alreadyCompleted: true };
                     completionValue = confirmed.completionValue ?? true;
+                } else if (res.code === 'SESSION_NOT_ACTIVE') {
+                    // CBT_RESET_EXIT_V1: attempt di-reset pengawas di tengah
+                    // finalisasi — keluar dari tab soal, bukan pesan galat.
+                    handleCbtSessionReset();
+                    return;
                 }
             }
         }

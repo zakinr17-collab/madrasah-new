@@ -15790,7 +15790,7 @@ app.post("/api/exam/attempt/answer", cbtAsyncEndpoint(async (req, res) => {
   if (isAttemptBlocked(req, sId, eId, key)) return res.status(403).json({ success: false, message: "Akses ujian sedang diblokir." });
 
   const session = activeExamSessions[key];
-  if (!session) return res.status(409).json({ success: false, message: "Session ujian tidak aktif. Muat ulang dan lanjutkan ujian." });
+  if (!session) return res.status(409).json({ success: false, code: 'SESSION_NOT_ACTIVE', message: "Session ujian tidak aktif. Muat ulang dan lanjutkan ujian." }); // CBT_RESET_EXIT_V1
   if (cbtSessionTakenOver(session, deviceSessionId)) return res.status(409).json({ success: false, code: 'SESSION_TAKEN_OVER', message: "Ujian ini sedang dibuka di perangkat lain." });
   const now = Date.now();
   if (session.endsAt && Number(session.endsAt) <= now) return res.status(409).json({ success: false, message: "Waktu ujian sudah habis." });
@@ -15882,6 +15882,8 @@ app.post("/api/exam/student-state", requireAuth, async (req, res) => {
     serverTime: now,
     blocked: isBlocked,
     forceFinished: isForceDone,
+    // CBT_RESET_EXIT_V1: sesi hilang tanpa status selesai = attempt di-reset pengawas
+    sessionReset: !session && !isForceDone && !completedExams[key],
     remainingTime: session ? session.timeLeft : null,
     messageBroadcast: bMsg,
     messagePersonal: pMsg
@@ -16028,6 +16030,8 @@ app.post("/api/exam/heartbeat", async (req, res) => {
     serverTime: now,
     blocked: isBlocked,
     forceFinished: isForceDone,
+    // CBT_RESET_EXIT_V1: sesi hilang tanpa status selesai = attempt di-reset pengawas
+    sessionReset: !session && !isForceDone && !completedExams[key],
     remainingTime: session ? session.timeLeft : null,
     messageBroadcast: bMsg,
     messagePersonal: pMsg
@@ -16193,7 +16197,7 @@ app.post("/api/exam/attempt/finish", cbtAsyncEndpoint(async (req, res) => {
   // Normal student submit still requires an active session. Staff Force Finish may recover
   // an interrupted attempt from already-persisted answers even when the live session is gone.
   if (!activeExamSessions[key] && !isStaffForceFinish) {
-    return res.status(409).json({ success: false, message: "Session ujian tidak aktif sehingga finalisasi ditolak." });
+    return res.status(409).json({ success: false, code: 'SESSION_NOT_ACTIVE', message: "Session ujian tidak aktif sehingga finalisasi ditolak." }); // CBT_RESET_EXIT_V1
   }
 
   let masterQuestions = studentExamMasterQuestions[key];
