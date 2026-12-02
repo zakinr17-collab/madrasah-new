@@ -16609,12 +16609,12 @@ function collectOrphanExamIdsForTenant(targetTenant: string): string[] {
 
 // EXAM_DETAIL_ARCHIVE_V1: hot/cold split for finished-exam detail.
 // Heavy per-student detail (answers, assigned questions, master questions,
-// violation logs) for exams that ended at least 7 days ago is kept only as
+// violation logs) for exams that ended at least 1 day ago is kept only as
 // delta rows in SQL and is not loaded into memory at boot. Opening such an
 // exam (Evaluasi, review, correction, reopen, backup) loads its detail back
 // on demand. Grades, completion flags and tab-switch counts stay hot: they
 // are small and the student exam list needs them.
-const EXAM_ARCHIVE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+const EXAM_ARCHIVE_AFTER_MS = 1 * 24 * 60 * 60 * 1000; // arsip 1 hari setelah jendela ujian berakhir (keputusan king 2026-12-02)
 const EXAM_ARCHIVE_DETAIL_STORES = ['studentExamAnswers', 'studentExamQuestions', 'studentExamMasterQuestions', 'examViolationLogs'];
 
 function examArchiveStoreRef(storeName: string): Record<string, any> {
