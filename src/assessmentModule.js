@@ -9403,7 +9403,9 @@ function bulkKoreksiEvaluasiSelected(method = 'ai') {
 }
 
 function evaluasiEscapeHtml(value) {
-    return String(value === undefined || value === null ? '' : value)
+    // QB_ENTITY_DECODE_V1: normalkan entitas lama ("&amp;") dulu — permukaan
+    // koreksi/preview evaluasi memakai escape ini, bukan assessmentEscapeHtml.
+    return assessmentDecodeLegacyEntities(String(value === undefined || value === null ? '' : value))
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
 }

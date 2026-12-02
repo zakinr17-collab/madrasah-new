@@ -5434,7 +5434,13 @@ function escapeHtml(text) {
                 // Pre-render LaTeX into safe HTML structures
                 const tryRender = (latex, displayMode) => {
                     try {
-                        return window.katex.renderToString(latex, {
+                        // QB_ENTITY_DECODE_V1: latex diambil dari teks yang sudah
+                        // di-escape ("&" -> "&amp;"); kembalikan dulu supaya KaTeX
+                        // tidak menggambar "amp;" di antara sel matriks.
+                        const cleanLatex = String(latex)
+                            .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+                            .replace(/&quot;/g, '"').replace(/&#039;/g, "'");
+                        return window.katex.renderToString(cleanLatex, {
                             displayMode: displayMode,
                             throwOnError: false
                         });
