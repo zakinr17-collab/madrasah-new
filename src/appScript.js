@@ -846,8 +846,38 @@ function safeSetLocalStorage(key, value) {
 }
 window.safeSetLocalStorage = safeSetLocalStorage;
 
+function appDecodeLegacyEntities(value) {
+    // QB_ENTITY_DECODE_V1: normalkan teks soal lama yang ter-escape ("&amp;")
+    // ke karakter aslinya sebelum disimpan, supaya penyimpanan tetap bersih.
+    let text = String(value === undefined || value === null ? '' : value);
+    if (!text || !/&(?:amp|lt|gt|quot|apos|#0*39|#x0*27);/i.test(text)) return text;
+    for (let pass = 0; pass < 2; pass++) {
+        const next = text
+            .replace(/&amp;/gi, '&')
+            .replace(/&lt;/gi, '<')
+            .replace(/&gt;/gi, '>')
+            .replace(/&quot;/gi, '"')
+            .replace(/&apos;|&#0*39;|&#x0*27;/gi, "'");
+        if (next === text) break;
+        text = next;
+    }
+    return text;
+}
+
 function saveState(key) {
     if (!key || appState[key] === undefined) return;
+
+    if (key === 'questionBank' && Array.isArray(appState.questionBank)) {
+        // QB_ENTITY_DECODE_V1: semua jalur simpan bank soal (convert, import,
+        // manual, AI) melewati sini — bersihkan entitas HTML dari teks soal.
+        for (const q of appState.questionBank) {
+            if (!q || typeof q !== 'object') continue;
+            if (typeof q.question === 'string') q.question = appDecodeLegacyEntities(q.question);
+            if (Array.isArray(q.options)) q.options = q.options.map(o => typeof o === 'string' ? appDecodeLegacyEntities(o) : o);
+            if (typeof q.answer === 'string') q.answer = appDecodeLegacyEntities(q.answer);
+            if (typeof q.explanation === 'string') q.explanation = appDecodeLegacyEntities(q.explanation);
+        }
+    }
     
     if (key === 'attendance' || key === 'teacherAttendance') {
         if (isOnlineServerAuthoritativeStorage()) {
