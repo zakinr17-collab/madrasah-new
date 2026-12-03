@@ -8202,6 +8202,10 @@ function erComputeRow(row) {
     }
     let nilai = Math.round(base * 100) / 100;
     if (cfg.kkm && nilai < cfg.kkm) nilai = cfg.kkm;
+    // ERAPORT_SHIFT_V1: geseran manual king (panah naik/turun) diterapkan
+    // sesudah KKM, dibatasi 0-100.
+    if (cfg.shift) nilai = Math.round((nilai + cfg.shift) * 100) / 100;
+    nilai = Math.max(0, Math.min(100, nilai));
     return { nilai: nilai };
 }
 
@@ -8251,6 +8255,7 @@ async function erHandleFile(ev) {
         // default config: subject of active grades page
         erState.subjectName = (appState.activeGradeSubject && appState.activeGradeSubject !== 'ALL') ? appState.activeGradeSubject : ((appState.subjects[0] || {}).name || '');
         erState.kkm = 75; erState.penalty = 2; erState.useTab = true; erState.wHar = 50; erState.wUjian = 50;
+        erState.shift = 0; erState.examGradeMap = {}; erState.loadedExamId = '';
         // default exam: latest exam matching subject
         const exams = (appState.exams || []).filter(e => String(e.subject || e.subjectName || '').toLowerCase() === erState.subjectName.toLowerCase());
         erState.examId = exams.length ? exams[exams.length - 1].id : '';
@@ -8304,6 +8309,17 @@ function erRenderWorkArea() {
                 <button type="button" id="er-recompute-btn" onclick="erRecompute(true)" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-wand-magic-sparkles mr-1"></i>Hitung Otomatis</button>
                 <button type="button" onclick="erDownload()" class="px-4 py-2 bg-indigo-700 hover:bg-indigo-800 text-white rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-download mr-1"></i>Unduh .xlsx</button>
             </div>
+            <div class="flex items-end gap-2 lg:col-span-2">
+                <div>
+                    <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Geser Semua Nilai</label>
+                    <div class="flex items-center gap-1.5">
+                        <button type="button" onclick="erShiftAll(-1)" title="Turunkan semua nilai" class="px-3 py-2 bg-white hover:bg-rose-50 border border-slate-200 text-rose-600 rounded-xl font-bold shadow-sm transition cursor-pointer"><i class="fa-solid fa-arrow-down"></i></button>
+                        <input type="number" id="er-shift-step" value="1" min="1" max="50" class="w-14 px-2 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-center"/>
+                        <button type="button" onclick="erShiftAll(1)" title="Naikkan semua nilai" class="px-3 py-2 bg-white hover:bg-emerald-50 border border-slate-200 text-emerald-600 rounded-xl font-bold shadow-sm transition cursor-pointer"><i class="fa-solid fa-arrow-up"></i></button>
+                        <span id="er-shift-label" class="text-[11px] font-semibold text-slate-500"></span>
+                    </div>
+                </div>
+            </div>
         </div>
         <div id="er-load-status" class="text-[11px] font-semibold text-slate-500"></div>
         <div id="er-match-summary" class="text-[11px] font-semibold text-slate-600"></div>
@@ -8316,6 +8332,8 @@ function erRenderWorkArea() {
 }
 
 function erSwitchSheet(name) {
+    // simpan edit manual/geseran sheet aktif sebelum berpindah
+    try { erCollectGridEdits(); } catch (e) {}
     erState.activeSheet = name;
     erRenderGrid();
     erApplyAutoToSheet();
@@ -8438,6 +8456,28 @@ function erApplyAutoToSheet() {
         const res = erComputeRow({ studentId: sid, name, tabCount });
         inp.value = (res.nilai === '') ? '' : res.nilai;
     });
+}
+
+// ERAPORT_SHIFT_V1: panah naik/turun menggeser semua nilai terisi di grid
+// sebesar langkah yang dipilih (dibatasi 0-100, baris kosong tetap kosong).
+// Total geseran disimpan di erState.shift agar sheet lain dan hitung ulang
+// berikutnya konsisten.
+function erShiftAll(dir) {
+    const stepEl = document.getElementById('er-shift-step');
+    const step = Math.max(1, Math.min(50, Number(stepEl && stepEl.value) || 1));
+    const delta = dir * step;
+    erState.shift = Math.round(((erState.shift || 0) + delta) * 100) / 100;
+    let moved = 0;
+    document.querySelectorAll('[data-er-nilai]').forEach(inp => {
+        if (inp.value === '' || inp.value === null || inp.value === undefined) return;
+        const v = Number(inp.value);
+        if (isNaN(v)) return;
+        inp.value = Math.max(0, Math.min(100, Math.round((v + delta) * 100) / 100));
+        moved++;
+    });
+    const label = document.getElementById('er-shift-label');
+    if (label) label.textContent = erState.shift ? `total geser ${erState.shift > 0 ? '+' : ''}${erState.shift}` : '';
+    if (!moved) showToast('Belum ada nilai terisi untuk digeser — klik Hitung Otomatis dulu.', 'warning');
 }
 
 function erDownload() {
@@ -8571,5 +8611,6 @@ window.erHandleFile = erHandleFile;
 window.erCloseModal;
 window.erSwitchSheet = erSwitchSheet;
 window.erRecompute = erRecompute;
+window.erShiftAll = erShiftAll;
 window.erDownload = erDownload;
 window.erApplyAutoToSheet = erApplyAutoToSheet;
