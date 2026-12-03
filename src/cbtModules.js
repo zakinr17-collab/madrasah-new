@@ -8108,6 +8108,10 @@ function erFindStudent(nameRaw) {
 }
 
 function erExamGradeFor(examId, studentId) {
+    // ERAPORT_LOAD_GRADES_V1: utamakan nilai yang baru dimuat dari server
+    // (endpoint monitor), baru peta lokal lama.
+    const loaded = erState.examGradeMap && erState.loadedExamId === String(examId) ? erState.examGradeMap[String(studentId)] : null;
+    if (loaded && loaded.finalScore !== null && loaded.finalScore !== undefined && loaded.finalScore !== '') return Number(loaded.finalScore);
     const key = studentId + '_' + examId;
     const grades = appState.studentExamGrades || JSON.parse(localStorage.getItem('madrasah_student_exam_grades') || '{}') || {};
     const g = grades[key] || grades[String(studentId) + '_' + String(examId)] || {};
@@ -8117,9 +8121,58 @@ function erExamGradeFor(examId, studentId) {
 }
 
 function erTabSwitchesFor(examId, studentId) {
+    const loaded = erState.examGradeMap && erState.loadedExamId === String(examId) ? erState.examGradeMap[String(studentId)] : null;
+    if (loaded && loaded.tabSwitches !== null && loaded.tabSwitches !== undefined) return Number(loaded.tabSwitches) || 0;
     const map = appState.studentTabSwitches || JSON.parse(localStorage.getItem('madrasah_student_tab_switches') || '{}') || {};
     const v = map[studentId + '_' + examId] || map[String(studentId) + '_' + String(examId)] || 0;
     return Number(v) || 0;
+}
+
+function erSetLoadStatus(text, kind) {
+    const el = document.getElementById('er-load-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'text-[11px] font-semibold ' + (kind === 'error' ? 'text-rose-600' : kind === 'ok' ? 'text-emerald-700' : 'text-slate-500');
+}
+
+// ERAPORT_LOAD_GRADES_V1: muat nilai ujian terpilih dari server (sumber yang
+// sama dengan Evaluasi). Tanpa ini kolom Nilai kosong bila browser belum
+// pernah membuka Evaluasi ujian tersebut.
+async function erLoadExamGrades(examId, force) {
+    if (!examId) { erState.examGradeMap = {}; erState.loadedExamId = ''; erSetLoadStatus(''); return true; }
+    if (!force && erState.loadedExamId === String(examId) && erState.examGradeMap) return true;
+    const btn = document.getElementById('er-recompute-btn');
+    const btnHtml = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>Memuat nilai…'; }
+    erSetLoadStatus('Memuat nilai ujian dari server…');
+    try {
+        const res = await fetch(`/api/exams/${encodeURIComponent(examId)}/monitor`, { cache: 'no-store' });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || data.success === false || !Array.isArray(data.students)) {
+            throw new Error((data && data.message) || 'Server tidak mengembalikan data nilai ujian.');
+        }
+        const map = {};
+        let graded = 0;
+        data.students.forEach(row => {
+            if (!row || row.studentId === undefined || row.studentId === null) return;
+            const sid = String(row.studentId);
+            const g = row.grade && typeof row.grade === 'object' ? row.grade : null;
+            map[sid] = {
+                finalScore: g && g.finalScore !== undefined ? g.finalScore : null,
+                tabSwitches: row.tabSwitches !== undefined ? row.tabSwitches : null
+            };
+            if (g && g.finalScore !== null && g.finalScore !== undefined && g.finalScore !== '') graded++;
+        });
+        erState.examGradeMap = map;
+        erState.loadedExamId = String(examId);
+        erSetLoadStatus(graded ? `Nilai ujian termuat dari server: ${graded} siswa sudah dinilai.` : 'Nilai ujian termuat, tetapi belum ada siswa yang selesai ujian ini — kolom Nilai kosong.', graded ? 'ok' : 'error');
+        return true;
+    } catch (err) {
+        erSetLoadStatus('Gagal memuat nilai ujian: ' + (err.message || err) + ' — periksa koneksi lalu klik Hitung Otomatis lagi.', 'error');
+        return false;
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = btnHtml; }
+    }
 }
 
 function erDailyAverage(subjectName, studentId) {
@@ -8248,16 +8301,18 @@ function erRenderWorkArea() {
                 <label for="er-usetab" class="text-[11px] font-semibold text-slate-600">Penalti keluar tab aktif</label>
             </div>
             <div class="flex items-end gap-2 lg:col-span-2">
-                <button type="button" onclick="erRecompute()" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-wand-magic-sparkles mr-1"></i>Hitung Otomatis</button>
+                <button type="button" id="er-recompute-btn" onclick="erRecompute(true)" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-wand-magic-sparkles mr-1"></i>Hitung Otomatis</button>
                 <button type="button" onclick="erDownload()" class="px-4 py-2 bg-indigo-700 hover:bg-indigo-800 text-white rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-download mr-1"></i>Unduh .xlsx</button>
             </div>
         </div>
+        <div id="er-load-status" class="text-[11px] font-semibold text-slate-500"></div>
         <div id="er-match-summary" class="text-[11px] font-semibold text-slate-600"></div>
         <div class="border border-slate-200 rounded-2xl overflow-hidden">
             <div class="overflow-x-auto max-h-[420px] overflow-y-auto"><div id="er-grid"></div></div>
         </div>
     `;
     erRenderGrid();
+    erRecompute();
 }
 
 function erSwitchSheet(name) {
@@ -8339,7 +8394,7 @@ function erRenderGrid() {
     if (ms) ms.innerHTML = `Match siswa: <b class="text-emerald-700">${stats.exact} cocok</b>, ${stats.fuzzy} mirip, ${stats.ambiguous} ragu, ${stats.none} tidak ketemu. Baris kuning = nama tidak cocok pasti — kolom Nilai bisa diisi manual. Nilai di bawah KKM otomatis jadi KKM; keluar tab memotong nilai (tidak tampil di template).`;
 }
 
-function erRecompute() {
+async function erRecompute(force) {
     const g = id => document.getElementById(id);
     if (!g('er-kkm')) return;
     erState.kkm = Number(g('er-kkm').value || 0);
@@ -8348,6 +8403,9 @@ function erRecompute() {
     erState.wHar = Number(g('er-whar').value || 0);
     erState.wUjian = Number(g('er-wujian').value || 0);
     erState.examId = g('er-exam-select') ? g('er-exam-select').value : '';
+    // ERAPORT_LOAD_GRADES_V1: pastikan nilai ujian terpilih sudah dimuat dari
+    // server sebelum menghitung (dengan indikator loading).
+    await erLoadExamGrades(erState.examId, !!force);
     erRenderGrid();
     erApplyAutoToSheet();
 }
