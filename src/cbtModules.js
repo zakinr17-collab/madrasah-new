@@ -2435,7 +2435,27 @@ function gradeImportMatchStudent(nama, students) {
     const loose = list.filter(s => gradeImportLooseKey(s.name) === lk);
     if (loose.length === 1) return { status: 'loose', student: loose[0] };
     if (loose.length > 1) return { status: 'ambiguous', student: null };
+    // GRADE_IMPORT_ABBR_V1: nama disingkat di file (mis. "M. Rizky") dicocokkan
+    // dengan nama lengkap di data siswa ("Muhammad Rizky") per kata: kata sama,
+    // sesama singkatan Muhammad, atau inisial satu huruf. Hanya bila unik.
+    const abbr = list.filter(s => gradeImportAbbrTokensMatch(nama, s.name));
+    if (abbr.length === 1) return { status: 'abbr', student: abbr[0] };
+    if (abbr.length > 1) return { status: 'ambiguous', student: null };
     return { status: 'none', student: null };
+}
+function gradeImportAbbrTokensMatch(a, b) {
+    const muhGroup = ['M', 'MUH', 'MOH', 'MOCH', 'MUHAMMAD', 'MUHAMAD', 'MOHAMMAD', 'MOHAMAD', 'MOCHAMAD', 'MOCHAMMAD'];
+    const ta = gradeImportNormKey(a).split(' ').filter(Boolean);
+    const tb = gradeImportNormKey(b).split(' ').filter(Boolean);
+    if (!ta.length || ta.length !== tb.length) return false;
+    return ta.every((tok, i) => {
+        const other = tb[i];
+        if (tok === other) return true;
+        if (muhGroup.includes(tok) && muhGroup.includes(other)) return true;
+        if (tok.length === 1 && other.startsWith(tok)) return true;
+        if (other.length === 1 && tok.startsWith(other)) return true;
+        return false;
+    });
 }
 function gradeImportExistingScore(classId, student, subjectName, category) {
     const g = (appState.grades || []).find(x =>
@@ -2653,7 +2673,7 @@ function gradeImportRowHtml(r, subjectName, category) {
                ${r.students.map(s => `<option value="${s.id}">${qbEscapeHtml(s.name)}</option>`).join('')}
            </select>
            <span class="block text-[10px] text-amber-600 mt-0.5">${r.status === 'ambiguous' ? 'Nama kembar di kelas ini, pilih yang benar.' : 'Nama tidak ditemukan di kelas ini.'}</span>`
-        : `<span class="font-semibold text-slate-700">${qbEscapeHtml(student ? student.name : '')}</span>${r.status === 'loose' ? '<span class="block text-[10px] text-slate-400">cocok setelah spasi/tanda baca diabaikan</span>' : ''}`;
+        : `<span class="font-semibold text-slate-700">${qbEscapeHtml(student ? student.name : '')}</span>${r.status === 'loose' ? '<span class="block text-[10px] text-slate-400">cocok setelah spasi/tanda baca diabaikan</span>' : ''}${r.status === 'abbr' ? '<span class="block text-[10px] text-slate-400">cocok setelah singkatan nama dikenali</span>' : ''}`;
     const scoreCell = r.score === null
         ? '<span class="text-slate-400">tanpa nilai — dilewati</span>'
         : `<span class="font-bold ${r.score > 100 ? 'text-amber-600' : 'text-teal-700'}">${r.score}</span>${r.score > 100 ? '<span class="block text-[10px] text-amber-600">di atas 100, periksa kolom nilai</span>' : ''}`;
