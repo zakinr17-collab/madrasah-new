@@ -2457,6 +2457,47 @@ function gradeImportAbbrTokensMatch(a, b) {
         return false;
     });
 }
+// GRADE_IMPORT_RENAME_V1: kandidat nama mirip untuk baris yang belum terpasang,
+// diurutkan dari yang paling mirip (kata cocok sesama singkatan + jarak ejaan).
+function gradeImportSimilarStudents(nama, students, limit) {
+    const muhGroup = ['M', 'MUH', 'MOH', 'MOCH', 'MUHAMMAD', 'MUHAMAD', 'MOHAMMAD', 'MOHAMAD', 'MOCHAMAD', 'MOCHAMMAD'];
+    const tokEq = (x, y) => x === y || (muhGroup.includes(x) && muhGroup.includes(y)) || (x.length === 1 && y.startsWith(x)) || (y.length === 1 && x.startsWith(y));
+    const editDist = (a, b) => {
+        const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+        for (let j = 0; j <= b.length; j++) dp[0][j] = j;
+        for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+            dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        }
+        return dp[a.length][b.length];
+    };
+    const ta = gradeImportNormKey(nama).split(' ').filter(Boolean);
+    const la = gradeImportLooseKey(nama);
+    const scored = (students || []).map(s => {
+        const tb = gradeImportNormKey(s.name).split(' ').filter(Boolean);
+        const used = new Set();
+        let matched = 0;
+        ta.forEach(tok => {
+            const j = tb.findIndex((o, k) => !used.has(k) && tokEq(tok, o));
+            if (j >= 0) { used.add(j); matched++; }
+        });
+        const tokenScore = matched / Math.max(ta.length, tb.length, 1);
+        const lb = gradeImportLooseKey(s.name);
+        const editRatio = la && lb ? 1 - editDist(la, lb) / Math.max(la.length, lb.length) : 0;
+        return { student: s, score: Math.max(tokenScore, editRatio) };
+    }).filter(x => x.score >= 0.5);
+    scored.sort((x, y) => y.score - x.score);
+    return scored.slice(0, limit || 3).map(x => x.student);
+}
+function gradeImportCleanFileName(nama) {
+    return String(nama || '').trim().replace(/\s+/g, ' ');
+}
+// Default centang ganti nama: beda ejaan nyata -> centang; beda singkatan saja
+// (file "M." vs data "Muhammad") -> tidak, nama lengkap dipertahankan.
+function gradeImportRenameDefault(fileName, rosterName) {
+    if (gradeImportNormKey(fileName) === gradeImportNormKey(rosterName)) return false;
+    if (gradeImportAbbrTokensMatch(fileName, rosterName)) return false;
+    return true;
+}
 function gradeImportExistingScore(classId, student, subjectName, category) {
     const g = (appState.grades || []).find(x =>
         String(x.classId) === String(classId) &&
@@ -2542,6 +2583,7 @@ function openGradeImportExcelModal() {
                 <div class="p-4 bg-slate-50 border-t flex flex-wrap justify-between items-center gap-2">
                     <span id="gi-summary" class="text-xs text-slate-500">Pilih file Excel untuk mulai. File cukup berisi kolom nama dan kolom nilai.</span>
                     <div class="flex space-x-2">
+                        <button type="button" id="gi-rename-all-btn" onclick="gradeImportRenameAll()" class="hidden px-4 py-2 bg-white hover:bg-teal-50 border border-teal-200 text-teal-700 rounded-xl text-xs font-semibold cursor-pointer">Centang Semua Ganti Nama</button>
                         <button type="button" onclick="document.getElementById('modal-container').innerHTML=''" class="px-4 py-2 bg-slate-100 hover:bg-slate-200 rounded-xl text-xs font-semibold cursor-pointer">Batal</button>
                         <button type="button" id="gi-save-btn" onclick="gradeImportSave()" disabled class="px-5 py-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold shadow cursor-pointer">Simpan Nilai</button>
                     </div>
@@ -2626,7 +2668,8 @@ function gradeImportRenderPreview() {
         return {
             idx, nama: r.nama, kelasLabel: r.kelasLabel, score: gradeImportParseScore(r.nilaiRaw),
             classId: cls ? String(cls.id) : '', className: cls ? cls.name : '',
-            studentId: m.student ? String(m.student.id) : '', status: m.status, students
+            studentId: m.student ? String(m.student.id) : '', status: m.status, students,
+            rename: m.student ? gradeImportRenameDefault(r.nama, m.student.name) : false
         };
     });
     window._gradeImportState = { rows: stateRows, subjectName, category };
@@ -2667,13 +2710,20 @@ function gradeImportRowHtml(r, subjectName, category) {
     const student = r.students.find(s => String(s.id) === String(r.studentId));
     const oldScore = student ? gradeImportExistingScore(r.classId, student, subjectName, category) : null;
     const needsPick = !r.studentId;
+    const similar = needsPick ? gradeImportSimilarStudents(r.nama, r.students, 3) : [];
+    const similarIds = new Set(similar.map(s => String(s.id)));
     const studentCell = needsPick
         ? `<select onchange="gradeImportRowStudentChange(${r.idx}, this.value)" class="w-full px-2 py-1 bg-amber-50 border border-amber-200 rounded-lg text-xs font-semibold">
                <option value="">— pilih siswa / lewati —</option>
-               ${r.students.map(s => `<option value="${s.id}">${qbEscapeHtml(s.name)}</option>`).join('')}
+               ${similar.length ? `<optgroup label="Nama mirip">${similar.map(s => `<option value="${s.id}">mirip: ${qbEscapeHtml(s.name)}</option>`).join('')}</optgroup>` : ''}
+               <optgroup label="Semua siswa kelas ini">${r.students.filter(s => !similarIds.has(String(s.id))).map(s => `<option value="${s.id}">${qbEscapeHtml(s.name)}</option>`).join('')}</optgroup>
            </select>
-           <span class="block text-[10px] text-amber-600 mt-0.5">${r.status === 'ambiguous' ? 'Nama kembar di kelas ini, pilih yang benar.' : 'Nama tidak ditemukan di kelas ini.'}</span>`
-        : `<span class="font-semibold text-slate-700">${qbEscapeHtml(student ? student.name : '')}</span>${r.status === 'loose' ? '<span class="block text-[10px] text-slate-400">cocok setelah spasi/tanda baca diabaikan</span>' : ''}${r.status === 'abbr' ? '<span class="block text-[10px] text-slate-400">cocok setelah singkatan nama dikenali</span>' : ''}`;
+           <span class="block text-[10px] text-amber-600 mt-0.5">${r.status === 'ambiguous' ? 'Nama kembar di kelas ini, pilih yang benar.' : (similar.length ? 'Nama tidak ditemukan persis — kandidat mirip ditampilkan di atas.' : 'Nama tidak ditemukan di kelas ini.')}</span>`
+        : `<span class="font-semibold text-slate-700">${qbEscapeHtml(student ? student.name : '')}</span>${r.status === 'loose' ? '<span class="block text-[10px] text-slate-400">cocok setelah spasi/tanda baca diabaikan</span>' : ''}${r.status === 'abbr' ? '<span class="block text-[10px] text-slate-400">cocok setelah singkatan nama dikenali</span>' : ''}${student && gradeImportNormKey(r.nama) !== gradeImportNormKey(student.name) ? `
+           <label class="flex items-start gap-1.5 mt-1 cursor-pointer">
+               <input type="checkbox" ${r.rename ? 'checked' : ''} onchange="gradeImportRenameToggle(${r.idx}, this.checked)" class="mt-0.5 accent-teal-600"/>
+               <span class="text-[11px] text-teal-800">Ganti nama siswa menjadi: <b>${qbEscapeHtml(gradeImportCleanFileName(r.nama))}</b>${gradeImportAbbrTokensMatch(r.nama, student.name) ? '<span class="block text-[10px] text-slate-400">file memakai singkatan; tanpa centang nama lengkap di data siswa dipertahankan</span>' : ''}</span>
+           </label>` : ''}`;
     const scoreCell = r.score === null
         ? '<span class="text-slate-400">tanpa nilai — dilewati</span>'
         : `<span class="font-bold ${r.score > 100 ? 'text-amber-600' : 'text-teal-700'}">${r.score}</span>${r.score > 100 ? '<span class="block text-[10px] text-amber-600">di atas 100, periksa kolom nilai</span>' : ''}`;
@@ -2691,6 +2741,8 @@ function gradeImportRowStudentChange(idx, studentId) {
     const r = st.rows.find(x => x.idx === idx);
     if (!r) return;
     r.studentId = studentId ? String(studentId) : '';
+    const picked = r.students.find(s => String(s.id) === String(r.studentId));
+    r.rename = picked ? gradeImportRenameDefault(r.nama, picked.name) : false;
     const tr = document.getElementById('gi-row-' + idx);
     if (tr) {
         const tmp = document.createElement('tbody');
@@ -2713,6 +2765,26 @@ function gradeImportGroupClassChange(key, classId) {
         const m = gradeImportMatchStudent(r.nama, r.students);
         r.studentId = m.student ? String(m.student.id) : '';
         r.status = m.status;
+        r.rename = m.student ? gradeImportRenameDefault(r.nama, m.student.name) : false;
+    });
+    gradeImportRenderPreviewKeepState();
+}
+
+function gradeImportRenameToggle(idx, checked) {
+    const st = window._gradeImportState;
+    if (!st) return;
+    const r = st.rows.find(x => x.idx === idx);
+    if (!r) return;
+    r.rename = !!checked;
+    gradeImportUpdateSummary();
+}
+
+function gradeImportRenameAll() {
+    const st = window._gradeImportState;
+    if (!st) return;
+    st.rows.forEach(r => {
+        const student = r.students.find(s => String(s.id) === String(r.studentId));
+        if (student && gradeImportNormKey(r.nama) !== gradeImportNormKey(student.name)) r.rename = true;
     });
     gradeImportRenderPreviewKeepState();
 }
@@ -2755,8 +2827,17 @@ function gradeImportUpdateSummary() {
     const ready = st.rows.filter(r => r.studentId && r.score !== null).length;
     const noScore = st.rows.filter(r => r.score === null).length;
     const unpicked = st.rows.filter(r => !r.studentId && r.score !== null).length;
-    summaryEl.textContent = `${ready} nilai siap disimpan` + (unpicked ? `, ${unpicked} nama belum dipasangkan` : '') + (noScore ? `, ${noScore} tanpa nilai dilewati` : '') + '.';
+    const renames = st.rows.filter(r => r.studentId && r.rename).length;
+    summaryEl.textContent = `${ready} nilai siap disimpan` + (unpicked ? `, ${unpicked} nama belum dipasangkan` : '') + (noScore ? `, ${noScore} tanpa nilai dilewati` : '') + (renames ? `, ${renames} nama siswa akan diperbarui sesuai file` : '') + '.';
     saveBtn.disabled = ready === 0;
+    const renameAllBtn = document.getElementById('gi-rename-all-btn');
+    if (renameAllBtn) {
+        const hasRenameable = st.rows.some(r => {
+            const student = r.students.find(s => String(s.id) === String(r.studentId));
+            return student && gradeImportNormKey(r.nama) !== gradeImportNormKey(student.name);
+        });
+        renameAllBtn.classList.toggle('hidden', !hasRenameable);
+    }
 }
 
 async function gradeImportSave() {
@@ -2804,7 +2885,7 @@ async function gradeImportSave() {
             id: existingIdx >= 0 ? appState.grades[existingIdx].id : ('GRD_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6)),
             classId: String(r.classId),
             studentId: String(student.id),
-            studentName: student.name,
+            studentName: r.rename ? gradeImportCleanFileName(r.nama) : student.name,
             className: r.className,
             subjectName,
             category,
@@ -2829,13 +2910,35 @@ async function gradeImportSave() {
         serverOk = resp.ok;
     } catch (e) {}
 
+    // GRADE_IMPORT_RENAME_V1: perbarui nama siswa sesuai file (data nilai lebih
+    // valid, penting untuk e-raport). PUT hanya {name}; field lain dipertahankan server.
+    let renamedOk = 0, renamedFail = 0;
+    const renameRows = ready.filter(r => r.rename);
+    for (const r of renameRows) {
+        const newName = gradeImportCleanFileName(r.nama);
+        try {
+            const resp = await fetch(`/api/students/${encodeURIComponent(r.studentId)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: newName })
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.success) throw new Error(data.message || 'Gagal memperbarui nama.');
+            const saved = data.student || { id: r.studentId, name: newName };
+            const idx = (appState.students || []).findIndex(s => String(s.id) === String(r.studentId));
+            if (idx >= 0) appState.students[idx] = { ...appState.students[idx], ...saved, name: newName };
+            renamedOk++;
+        } catch (e) { renamedFail++; }
+    }
+    if (renamedOk && typeof saveState === 'function') saveState('students');
+
     const skipped = st.rows.length - payloadItems.length;
     appState.activeGradeClassId = String(ready[0].classId);
     appState.activeGradeSubject = subjectName;
     safeSetLocalStorage('madrasah_activeGradeClassId', appState.activeGradeClassId);
     safeSetLocalStorage('madrasah_activeGradeSubject', subjectName);
     document.getElementById('modal-container').innerHTML = '';
-    showToast(`Berhasil mengimpor ${payloadItems.length} nilai ke kolom "${category}" (${subjectName})${skipped ? `, ${skipped} baris dilewati` : ''}${serverOk ? '' : ' — tersimpan lokal, server belum terkonfirmasi'}.`, serverOk ? 'success' : 'warning');
+    showToast(`Berhasil mengimpor ${payloadItems.length} nilai ke kolom "${category}" (${subjectName})${skipped ? `, ${skipped} baris dilewati` : ''}${renamedOk ? `, ${renamedOk} nama siswa diperbarui` : ''}${renamedFail ? `, ${renamedFail} nama gagal diperbarui (perlu akun admin/bos)` : ''}${serverOk ? '' : ' — tersimpan lokal, server belum terkonfirmasi'}.`, serverOk && !renamedFail ? 'success' : 'warning');
     renderGradesModule(document.getElementById('view-container'));
 }
 
@@ -7933,6 +8036,8 @@ Object.assign(window, {
   gradeImportRenderPreview,
   gradeImportRowStudentChange,
   gradeImportGroupClassChange,
+  gradeImportRenameToggle,
+  gradeImportRenameAll,
   gradeImportSave,
   renderJournalModule,
   openJournalModal,
