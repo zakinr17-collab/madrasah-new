@@ -8083,7 +8083,7 @@ Object.assign(window, {
 // Template ditampilkan PERSIS apa adanya; satu-satunya perubahan: kolom Nilai
 // terisi otomatis dari rumus (bobot harian+ujian, penalti keluar tab, floor KKM)
 // dan bisa diedit manual. Tidak ada kolom tambahan.
-let erState = { wb: null, sheetNames: [], activeSheet: null, matchMap: {}, kkm: 75, penalty: 2, useTab: true };
+let erState = { wb: null, sheetNames: [], activeSheet: null, matchMap: {}, kkm: 75, penentuCategory: '', gradesList: null, gradesLoaded: false };
 
 function erNormalizeName(s) {
     return String(s || '').toLowerCase()
@@ -8124,27 +8124,6 @@ function erFindStudent(nameRaw, nisnRaw) {
     return { student: null, confidence: 'none' };
 }
 
-function erExamGradeFor(examId, studentId) {
-    // ERAPORT_LOAD_GRADES_V1: utamakan nilai yang baru dimuat dari server
-    // (endpoint monitor), baru peta lokal lama.
-    const loaded = erState.examGradeMap && erState.loadedExamId === String(examId) ? erState.examGradeMap[String(studentId)] : null;
-    if (loaded && loaded.finalScore !== null && loaded.finalScore !== undefined && loaded.finalScore !== '') return Number(loaded.finalScore);
-    const key = studentId + '_' + examId;
-    const grades = appState.studentExamGrades || JSON.parse(localStorage.getItem('madrasah_student_exam_grades') || '{}') || {};
-    const g = grades[key] || grades[String(studentId) + '_' + String(examId)] || {};
-    const finalVal = g.finalScore;
-    if (finalVal === null || finalVal === undefined || finalVal === '') return null;
-    return Number(finalVal);
-}
-
-function erTabSwitchesFor(examId, studentId) {
-    const loaded = erState.examGradeMap && erState.loadedExamId === String(examId) ? erState.examGradeMap[String(studentId)] : null;
-    if (loaded && loaded.tabSwitches !== null && loaded.tabSwitches !== undefined) return Number(loaded.tabSwitches) || 0;
-    const map = appState.studentTabSwitches || JSON.parse(localStorage.getItem('madrasah_student_tab_switches') || '{}') || {};
-    const v = map[studentId + '_' + examId] || map[String(studentId) + '_' + String(examId)] || 0;
-    return Number(v) || 0;
-}
-
 function erSetLoadStatus(text, kind) {
     const el = document.getElementById('er-load-status');
     if (!el) return;
@@ -8152,50 +8131,109 @@ function erSetLoadStatus(text, kind) {
     el.className = 'text-[11px] font-semibold ' + (kind === 'error' ? 'text-rose-600' : kind === 'ok' ? 'text-emerald-700' : 'text-slate-500');
 }
 
-// ERAPORT_LOAD_GRADES_V1: muat nilai ujian terpilih dari server (sumber yang
-// sama dengan Evaluasi). Tanpa ini kolom Nilai kosong bila browser belum
-// pernah membuka Evaluasi ujian tersebut.
-async function erLoadExamGrades(examId, force) {
-    if (!examId) { erState.examGradeMap = {}; erState.loadedExamId = ''; erSetLoadStatus('Ujian CBT belum dipilih — pilih ujian pada dropdown "Ujian CBT" di atas. Nilai ujian adalah penentu, tanpa ujian kolom Nilai tetap kosong.', 'error'); return true; }
-    if (!force && erState.loadedExamId === String(examId) && erState.examGradeMap) return true;
+// ERAPORT_PENENTU_NILAI_V1: nilai penentu diambil dari kolom Daftar Nilai
+// (judul nilai/kategori di Manajemen Nilai), BUKAN dari jadwal ujian CBT.
+// Daftar nilai dimuat segar dari server agar tidak bergantung isi browser ini.
+function erGradesSource() {
+    return erState.gradesList || appState.grades || [];
+}
+
+async function erLoadGradesFresh(force) {
+    if (!force && erState.gradesLoaded && erState.gradesList) return true;
     const btn = document.getElementById('er-recompute-btn');
     const btnHtml = btn ? btn.innerHTML : '';
     if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>Memuat nilai…'; }
-    erSetLoadStatus('Memuat nilai ujian dari server…');
+    erSetLoadStatus('Memuat daftar nilai dari server…');
     try {
-        const res = await fetch(`/api/exams/${encodeURIComponent(examId)}/monitor`, { cache: 'no-store' });
+        const res = await fetch('/api/grades', { cache: 'no-store' });
         const data = await res.json().catch(() => null);
-        if (!res.ok || !data || data.success === false || !Array.isArray(data.students)) {
-            throw new Error((data && data.message) || 'Server tidak mengembalikan data nilai ujian.');
+        if (!res.ok || !data || data.success === false || !Array.isArray(data.grades)) {
+            throw new Error((data && data.message) || 'Server tidak mengembalikan daftar nilai.');
         }
-        const map = {};
-        let graded = 0;
-        data.students.forEach(row => {
-            if (!row || row.studentId === undefined || row.studentId === null) return;
-            const sid = String(row.studentId);
-            const g = row.grade && typeof row.grade === 'object' ? row.grade : null;
-            map[sid] = {
-                finalScore: g && g.finalScore !== undefined ? g.finalScore : null,
-                tabSwitches: row.tabSwitches !== undefined ? row.tabSwitches : null
-            };
-            if (g && g.finalScore !== null && g.finalScore !== undefined && g.finalScore !== '') graded++;
-        });
-        erState.examGradeMap = map;
-        erState.loadedExamId = String(examId);
-        erSetLoadStatus(graded ? `Nilai ujian termuat dari server: ${graded} siswa sudah dinilai.` : 'Nilai ujian termuat, tetapi belum ada siswa yang selesai ujian ini — kolom Nilai kosong.', graded ? 'ok' : 'error');
+        erState.gradesList = data.grades;
+        erState.gradesLoaded = true;
         return true;
     } catch (err) {
-        erSetLoadStatus('Gagal memuat nilai ujian: ' + (err.message || err) + ' — periksa koneksi lalu klik Hitung Otomatis lagi.', 'error');
+        erState.gradesList = appState.grades || [];
+        erState.gradesLoaded = true;
+        erSetLoadStatus('Gagal memuat daftar nilai dari server (' + (err.message || err) + ') — memakai data nilai di browser ini.', 'error');
         return false;
     } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = btnHtml; }
     }
 }
 
+// Kolom nilai (judul nilai) untuk mapel terpilih, dengan jumlah siswa yang
+// punya nilai di kolom itu. Urutan: jumlah siswa terbanyak dulu.
+function erPenentuCategories(subjectName) {
+    const subj = String(subjectName || '').trim().toLowerCase();
+    const byCat = new Map();
+    erGradesSource().forEach(g => {
+        if (!g || g.score === undefined || g.score === null || g.score === '') return;
+        if (String(g.subjectName || '').trim().toLowerCase() !== subj) return;
+        const cat = String(g.category || '').trim();
+        if (!cat) return;
+        const key = cat.toLowerCase();
+        if (!byCat.has(key)) byCat.set(key, { name: cat, students: new Set() });
+        byCat.get(key).students.add(String(g.studentId));
+    });
+    return Array.from(byCat.values())
+        .map(c => ({ name: c.name, count: c.students.size }))
+        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+function erGradeFor(studentId, category) {
+    const subj = String(erState.subjectName || '').trim().toLowerCase();
+    const cat = String(category || '').trim().toLowerCase();
+    if (!cat) return null;
+    const g = erGradesSource().find(x =>
+        String(x.studentId) === String(studentId) &&
+        String(x.subjectName || '').trim().toLowerCase() === subj &&
+        String(x.category || '').trim().toLowerCase() === cat &&
+        x.score !== undefined && x.score !== null && x.score !== ''
+    );
+    return g ? Number(g.score) : null;
+}
+
+function erPopulatePenentuSelect() {
+    const sel = document.getElementById('er-penentu-select');
+    if (!sel) return;
+    const cats = erPenentuCategories(erState.subjectName);
+    const prev = erState.penentuCategory || '';
+    sel.innerHTML = '<option value="">— Pilih kolom nilai penentu —</option>' +
+        cats.map(c => `<option value="${qbEscapeAttr(c.name)}">${qbEscapeHtml(c.name)} (${c.count} siswa)</option>`).join('');
+    let chosen = cats.find(c => c.name.toLowerCase() === prev.toLowerCase());
+    if (!chosen) chosen = cats.find(c => c.name.toLowerCase() === 'am') || cats[0] || null;
+    erState.penentuCategory = chosen ? chosen.name : '';
+    sel.value = erState.penentuCategory;
+    if (!cats.length) {
+        erSetLoadStatus(`Belum ada kolom nilai untuk mapel "${erState.subjectName}" di Daftar Nilai — isi nilai dulu di Manajemen Nilai, atau ganti mapel di atas.`, 'error');
+    } else if (chosen) {
+        erSetLoadStatus(`Daftar nilai termuat. Penentu "${chosen.name}": ${chosen.count} siswa punya nilai.`, 'ok');
+    }
+}
+
+function erPopulateSubjectSelect() {
+    const sel = document.getElementById('er-subject-select');
+    if (!sel) return;
+    const names = [];
+    const seen = new Set();
+    const add = (n) => { const v = String(n || '').trim(); if (v && !seen.has(v.toLowerCase())) { seen.add(v.toLowerCase()); names.push(v); } };
+    (appState.subjects || []).forEach(s => add(s && (s.name || s.subjectName)));
+    erGradesSource().forEach(g => add(g && g.subjectName));
+    if (erState.subjectName && !seen.has(erState.subjectName.toLowerCase())) names.unshift(erState.subjectName);
+    sel.innerHTML = names.map(n => `<option value="${qbEscapeAttr(n)}">${qbEscapeHtml(n)}</option>`).join('');
+    sel.value = erState.subjectName || (names[0] || '');
+    erState.subjectName = sel.value;
+}
+
 function erDailyAverage(subjectName, studentId) {
-    const gs = (appState.grades || []).filter(g =>
+    // Rata-rata harian = semua kolom nilai mapel ini SELAIN kolom penentu.
+    const penentu = String(erState.penentuCategory || '').trim().toLowerCase();
+    const gs = erGradesSource().filter(g =>
         String(g.studentId) === String(studentId) &&
         (String(g.subjectName || '').trim().toLowerCase() === String(subjectName || '').trim().toLowerCase()) &&
+        String(g.category || '').trim().toLowerCase() !== penentu &&
         g.score !== undefined && g.score !== null && g.score !== ''
     );
     if (!gs.length) return null;
@@ -8203,20 +8241,17 @@ function erDailyAverage(subjectName, studentId) {
 }
 
 function erComputeRow(row) {
-    // row: {studentId, name, tabCount}
-    // Rumus: (bobot harian × rata harian + bobot ujian × nilai ujian) − (keluar tab × potongan)
-    // lalu floor KKM. Belum ujian akhir → kosong (penentu = nilai ujian akhir).
+    // row: {studentId, name}
+    // Rumus: bobot harian × rata harian (kolom selain penentu) + bobot
+    // penentu × nilai kolom penentu, lalu floor KKM. Siswa tanpa nilai di
+    // kolom penentu → kosong.
     const cfg = erState;
-    const examId = cfg.examId;
-    const examVal = examId ? erExamGradeFor(examId, row.studentId) : null;
-    if (examVal === null || examVal === undefined || isNaN(examVal)) return { nilai: '' };
+    const penentuVal = erGradeFor(row.studentId, cfg.penentuCategory);
+    if (penentuVal === null || penentuVal === undefined || isNaN(penentuVal)) return { nilai: '' };
     const daily = erDailyAverage(cfg.subjectName, row.studentId);
     let base;
-    if (daily === null || isNaN(daily)) base = examVal;
-    else base = (daily * (cfg.wHar / 100)) + (examVal * (cfg.wUjian / 100));
-    if (cfg.useTab && row.tabCount > 0) {
-        base = base - (row.tabCount * (cfg.penalty || 0));
-    }
+    if (daily === null || isNaN(daily)) base = penentuVal;
+    else base = (daily * (cfg.wHar / 100)) + (penentuVal * (cfg.wUjian / 100));
     let nilai = Math.round(base * 100) / 100;
     if (cfg.kkm && nilai < cfg.kkm) nilai = cfg.kkm;
     // ERAPORT_SHIFT_V1: geseran manual king (panah naik/turun) diterapkan
@@ -8271,14 +8306,8 @@ async function erHandleFile(ev) {
         erState.activeSheet = wb.SheetNames[0];
         // default config: subject of active grades page
         erState.subjectName = (appState.activeGradeSubject && appState.activeGradeSubject !== 'ALL') ? appState.activeGradeSubject : ((appState.subjects[0] || {}).name || '');
-        erState.kkm = 75; erState.penalty = 2; erState.useTab = true; erState.wHar = 50; erState.wUjian = 50;
-        erState.shift = 0; erState.examGradeMap = {}; erState.loadedExamId = '';
-        // default exam: latest exam matching subject; bila tidak ada yang
-        // cocok mapelnya, pakai ujian paling akhir agar Hitung langsung jalan
-        // (status memuat nilai menunjukkan ujian mana yang dipakai).
-        const exams = (appState.exams || []).filter(e => String(e.subject || e.subjectName || '').toLowerCase() === erState.subjectName.toLowerCase());
-        const allExams = appState.exams || [];
-        erState.examId = exams.length ? exams[exams.length - 1].id : (allExams.length ? allExams[allExams.length - 1].id : '');
+        erState.kkm = 75; erState.wHar = 50; erState.wUjian = 50;
+        erState.shift = 0; erState.penentuCategory = ''; erState.gradesList = null; erState.gradesLoaded = false;
         erRenderWorkArea();
     } catch (err) {
         showToast('Gagal membaca template: ' + (err.message || err), 'error');
@@ -8298,33 +8327,27 @@ function erRenderWorkArea() {
                     ${erState.sheetNames.map(n => `<option value="${n}" ${n === erState.activeSheet ? 'selected' : ''}>${n}</option>`).join('')}
                 </select>
             </div>
+            <div>
+                <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Mapel</label>
+                <select id="er-subject-select" onchange="erRecompute()" class="w-full px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold"></select>
+            </div>
             <div class="col-span-2">
-                <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Ujian CBT (nilai akhir — penentu)</label>
-                <select id="er-exam-select" onchange="erRecompute()" class="w-full px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold">
-                    <option value="">— Tidak ada (nilai kosong) —</option>
-                    ${(appState.exams || []).map(e => `<option value="${e.id}" ${String(e.id) === String(erState.examId || '') ? 'selected' : ''}>${qbEscapeHtml(e.title || e.name || e.id)}</option>`).join('')}
-                </select>
+                <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Nilai Penentu (dari Daftar Nilai)</label>
+                <select id="er-penentu-select" onchange="erRecompute()" class="w-full px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold"></select>
             </div>
             <div>
                 <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Bobot Harian %</label>
                 <input type="number" id="er-whar" value="${erState.wHar}" min="0" max="100" onchange="erRecompute()" class="w-full px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold"/>
             </div>
             <div>
-                <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Bobot Ujian %</label>
+                <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Bobot Penentu %</label>
                 <input type="number" id="er-wujian" value="${erState.wUjian}" min="0" max="100" onchange="erRecompute()" class="w-full px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold"/>
             </div>
             <div>
                 <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">KKM (batas bawah)</label>
                 <input type="number" id="er-kkm" value="${erState.kkm}" min="0" max="100" onchange="erRecompute()" class="w-full px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold"/>
             </div>
-            <div>
-                <label class="block text-[10px] font-bold uppercase text-slate-500 mb-1">Potongan / keluar tab</label>
-                <input type="number" id="er-penalty" value="${erState.penalty}" min="0" max="100" onchange="erRecompute()" class="w-full px-2.5 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold"/>
-            </div>
-            <div class="flex items-center gap-2 pb-1">
-                <input type="checkbox" id="er-usetab" ${erState.useTab ? 'checked' : ''} onchange="erRecompute()" class="w-4 h-4 text-indigo-600 rounded cursor-pointer"/>
-                <label for="er-usetab" class="text-[11px] font-semibold text-slate-600">Penalti keluar tab aktif</label>
-            </div>
+
             <div class="flex items-end gap-2 lg:col-span-2">
                 <button type="button" id="er-recompute-btn" onclick="erRecompute(true)" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-wand-magic-sparkles mr-1"></i>Hitung Otomatis</button>
                 <button type="button" onclick="erDownload()" class="px-4 py-2 bg-indigo-700 hover:bg-indigo-800 text-white rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-download mr-1"></i>Unduh .xlsx</button>
@@ -8433,21 +8456,22 @@ function erRenderGrid() {
     html += '</tbody></table>';
     grid.innerHTML = html;
     const ms = document.getElementById('er-match-summary');
-    if (ms) ms.innerHTML = `Match siswa: <b class="text-emerald-700">${stats.exact} cocok</b>, ${stats.fuzzy} mirip, ${stats.ambiguous} ragu, ${stats.none} tidak ketemu. Baris kuning = nama tidak cocok pasti — kolom Nilai bisa diisi manual. Nilai di bawah KKM otomatis jadi KKM; keluar tab memotong nilai (tidak tampil di template).`;
+    if (ms) ms.innerHTML = `Match siswa: <b class="text-emerald-700">${stats.exact} cocok</b>, ${stats.fuzzy} mirip, ${stats.ambiguous} ragu, ${stats.none} tidak ketemu. Baris kuning = nama tidak cocok pasti — kolom Nilai bisa diisi manual. Nilai di bawah KKM otomatis jadi KKM. Siswa tanpa nilai di kolom penentu tetap kosong.`;
 }
 
 async function erRecompute(force) {
     const g = id => document.getElementById(id);
     if (!g('er-kkm')) return;
     erState.kkm = Number(g('er-kkm').value || 0);
-    erState.penalty = Number(g('er-penalty').value || 0);
-    erState.useTab = g('er-usetab').checked;
     erState.wHar = Number(g('er-whar').value || 0);
     erState.wUjian = Number(g('er-wujian').value || 0);
-    erState.examId = g('er-exam-select') ? g('er-exam-select').value : '';
-    // ERAPORT_LOAD_GRADES_V1: pastikan nilai ujian terpilih sudah dimuat dari
-    // server sebelum menghitung (dengan indikator loading).
-    await erLoadExamGrades(erState.examId, !!force);
+    if (g('er-subject-select') && g('er-subject-select').value) erState.subjectName = g('er-subject-select').value;
+    if (g('er-penentu-select')) erState.penentuCategory = g('er-penentu-select').value;
+    // ERAPORT_PENENTU_NILAI_V1: muat daftar nilai segar dari server, lalu
+    // segarkan pilihan mapel + kolom penentu sebelum menghitung.
+    await erLoadGradesFresh(!!force);
+    erPopulateSubjectSelect();
+    erPopulatePenentuSelect();
     erRenderGrid();
     erApplyAutoToSheet();
 }
@@ -8476,8 +8500,7 @@ function erApplyAutoToSheet() {
         const nameCell = ws[XLSX.utils.encode_cell({ r, c: erState.colNama })];
         const name = String(nameCell && nameCell.v || '').trim();
         if (!sid || !name) return;
-        const tabCount = erTabSwitchesFor(erState.examId, sid);
-        const res = erComputeRow({ studentId: sid, name, tabCount });
+        const res = erComputeRow({ studentId: sid, name });
         inp.value = (res.nilai === '') ? '' : res.nilai;
     });
 }
@@ -8525,7 +8548,7 @@ function erDownload() {
                 if (t && !t.startsWith('xl/')) t = 'xl/' + t.replace(/^\/+/, '');
                 sheetPaths[name] = t; return m;
             });
-            const examId = erState.examId;
+            const penentuCategory = erState.penentuCategory;
             const patchedSheets = [];
             for (const sheetName of erState.sheetNames) {
                 const path = sheetPaths[sheetName];
@@ -8548,7 +8571,7 @@ function erDownload() {
                     return v[1];
                 };
                 // parse rows: cari header
-                let headerRow = -1, colNama = -1, colNilai = -1;
+                let headerRow = -1, colNama = -1, colNilai = -1, colNisnDl = -1;
                 const rowRe = /<row[^>]*r="(\d+)"[^>]*>([\s\S]*?)<\/row>/g;
                 let rm;
                 const rowsFound = [];
@@ -8560,6 +8583,7 @@ function erDownload() {
                         const v = cellStr(cm[0]).trim().toLowerCase();
                         if (v === 'nama') { headerRow = row.r; colNama = colNameToIdx(cm[1]); }
                         if (v === 'nilai') colNilai = colNameToIdx(cm[1]);
+                        if (v === 'nisn' || v === 'nis') colNisnDl = colNameToIdx(cm[1]);
                     }
                     if (headerRow !== -1 && colNilai !== -1) break;
                 }
@@ -8574,15 +8598,15 @@ function erDownload() {
                     const nameC = wbWs[XLSX.utils.encode_cell({ r: r - 1, c: colNama })];
                     const name = String(nameC && nameC.v || '').trim();
                     if (!name) continue;
-                    const m = erFindStudent(name);
+                    const nisnC = colNisnDl !== -1 ? wbWs[XLSX.utils.encode_cell({ r: r - 1, c: colNisnDl })] : null;
+                    const m = erFindStudent(name, nisnC && nisnC.v !== undefined ? nisnC.v : '');
                     const ref = XLSX.utils.encode_cell({ r: r - 1, c: colNilai });
                     const cur = wbWs[ref];
                     let val;
                     if (cur && cur.v !== undefined && cur.v !== null && cur.v !== '') {
                         val = cur.v; // nilai di workbook state (auto + manual edits)
-                    } else if (m.student && examId) {
-                        const tabCount = erTabSwitchesFor(examId, m.student.id);
-                        const res = erComputeRow({ studentId: m.student.id, name, tabCount });
+                    } else if (m.student && penentuCategory) {
+                        const res = erComputeRow({ studentId: m.student.id, name });
                         val = (res.nilai === '') ? '' : res.nilai;
                     } else {
                         continue; // tidak match & tidak ada nilai state → biarkan template
