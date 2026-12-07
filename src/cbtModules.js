@@ -8092,12 +8092,29 @@ function erNormalizeName(s) {
         .trim();
 }
 
-function erFindStudent(nameRaw) {
+// ERAPORT_NISN_CLOSE_V1: template RDM membawa kolom Nisn — cocokkan lewat
+// NISN dulu (pasti, lintas kelas), baru nama di SEMUA siswa (bukan hanya
+// kelas aktif di Manajemen Nilai), termasuk singkatan nama.
+function erFindStudent(nameRaw, nisnRaw) {
+    const students = appState.students || [];
+    const nisnDigits = String(nisnRaw === undefined || nisnRaw === null ? '' : nisnRaw).replace(/[^0-9]/g, '');
+    if (nisnDigits.length >= 5) {
+        const byNisn = students.filter(s => String(s.nisn || s.nis || '').replace(/[^0-9]/g, '') === nisnDigits);
+        if (byNisn.length === 1) return { student: byNisn[0], confidence: 'exact' };
+        if (byNisn.length > 1) return { student: null, confidence: 'ambiguous', candidates: byNisn.map(c => c.name) };
+    }
     const norm = erNormalizeName(nameRaw);
     if (!norm) return null;
-    const students = (appState.students || []).filter(s => String(s.classId || s.class_id) === String(appState.activeGradeClassId));
-    let exact = students.find(s => erNormalizeName(s.name) === norm);
-    if (exact) return { student: exact, confidence: 'exact' };
+    const exactAll = students.filter(s => erNormalizeName(s.name) === norm);
+    if (exactAll.length === 1) return { student: exactAll[0], confidence: 'exact' };
+    if (exactAll.length > 1) {
+        const inClass = exactAll.filter(s => String(s.classId || s.class_id) === String(appState.activeGradeClassId));
+        if (inClass.length === 1) return { student: inClass[0], confidence: 'exact' };
+        return { student: null, confidence: 'ambiguous', candidates: exactAll.map(c => c.name) };
+    }
+    const abbr = students.filter(s => gradeImportAbbrTokensMatch(nameRaw, s.name));
+    if (abbr.length === 1) return { student: abbr[0], confidence: 'fuzzy' };
+    if (abbr.length > 1) return { student: null, confidence: 'ambiguous', candidates: abbr.map(c => c.name) };
     const cand = students.filter(s => {
         const n = erNormalizeName(s.name);
         return n && (n.includes(norm) || norm.includes(n));
@@ -8139,7 +8156,7 @@ function erSetLoadStatus(text, kind) {
 // sama dengan Evaluasi). Tanpa ini kolom Nilai kosong bila browser belum
 // pernah membuka Evaluasi ujian tersebut.
 async function erLoadExamGrades(examId, force) {
-    if (!examId) { erState.examGradeMap = {}; erState.loadedExamId = ''; erSetLoadStatus(''); return true; }
+    if (!examId) { erState.examGradeMap = {}; erState.loadedExamId = ''; erSetLoadStatus('Ujian CBT belum dipilih — pilih ujian pada dropdown "Ujian CBT" di atas. Nilai ujian adalah penentu, tanpa ujian kolom Nilai tetap kosong.', 'error'); return true; }
     if (!force && erState.loadedExamId === String(examId) && erState.examGradeMap) return true;
     const btn = document.getElementById('er-recompute-btn');
     const btnHtml = btn ? btn.innerHTML : '';
@@ -8216,7 +8233,7 @@ function openERaportModal() {
     modal.innerHTML = `
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4 overflow-y-auto">
             <div class="bg-white w-full max-w-5xl rounded-3xl shadow-2xl overflow-hidden my-6">
-                <div class="p-5 bg-gradient-to-r from-indigo-600 to-indigo-700 text-white flex items-center justify-between">
+                <div class="p-5 bg-gradient-to-r from-indigo-600 to-indigo-700 text-white flex items-center justify-between sticky top-0 z-10">
                     <div class="flex items-center space-x-3">
                         <div class="w-10 h-10 bg-white/20 rounded-2xl flex items-center justify-between text-xl"><i class="fa-solid fa-file-arrow-up"></i></div>
                         <div>
@@ -8256,9 +8273,12 @@ async function erHandleFile(ev) {
         erState.subjectName = (appState.activeGradeSubject && appState.activeGradeSubject !== 'ALL') ? appState.activeGradeSubject : ((appState.subjects[0] || {}).name || '');
         erState.kkm = 75; erState.penalty = 2; erState.useTab = true; erState.wHar = 50; erState.wUjian = 50;
         erState.shift = 0; erState.examGradeMap = {}; erState.loadedExamId = '';
-        // default exam: latest exam matching subject
+        // default exam: latest exam matching subject; bila tidak ada yang
+        // cocok mapelnya, pakai ujian paling akhir agar Hitung langsung jalan
+        // (status memuat nilai menunjukkan ujian mana yang dipakai).
         const exams = (appState.exams || []).filter(e => String(e.subject || e.subjectName || '').toLowerCase() === erState.subjectName.toLowerCase());
-        erState.examId = exams.length ? exams[exams.length - 1].id : '';
+        const allExams = appState.exams || [];
+        erState.examId = exams.length ? exams[exams.length - 1].id : (allExams.length ? allExams[allExams.length - 1].id : '');
         erRenderWorkArea();
     } catch (err) {
         showToast('Gagal membaca template: ' + (err.message || err), 'error');
@@ -8308,6 +8328,7 @@ function erRenderWorkArea() {
             <div class="flex items-end gap-2 lg:col-span-2">
                 <button type="button" id="er-recompute-btn" onclick="erRecompute(true)" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-wand-magic-sparkles mr-1"></i>Hitung Otomatis</button>
                 <button type="button" onclick="erDownload()" class="px-4 py-2 bg-indigo-700 hover:bg-indigo-800 text-white rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-download mr-1"></i>Unduh .xlsx</button>
+                <button type="button" onclick="erCloseModal()" class="px-4 py-2 bg-white hover:bg-rose-50 border border-slate-300 text-rose-600 rounded-xl font-bold shadow transition cursor-pointer"><i class="fa-solid fa-xmark mr-1"></i>Tutup</button>
             </div>
             <div class="flex items-end gap-2 lg:col-span-2">
                 <div>
@@ -8363,12 +8384,14 @@ function erRenderGrid() {
     }
     erState.headerRow = headerRow; erState.colNama = colNama; erState.colNilai = colNilai;
     // kolom ID Siswa disembunyikan di tampilan (terlalu panjang) — tetap utuh di file export
-    let colID = -1;
+    let colID = -1, colNisn = -1;
     for (let c = range.s.c; c <= range.e.c; c++) {
         const v = String((ws[XLSX.utils.encode_cell({ r: headerRow, c })] || {}).v || '').trim().toLowerCase();
-        if (v === 'id siswa') { colID = c; break; }
+        if (v === 'id siswa') colID = c;
+        if (v === 'nisn' || v === 'nis') colNisn = c;
     }
     erState.colID = colID;
+    erState.colNisn = colNisn;
     // Tampilan = template persis, kecuali ID Siswa disembunyikan
     let html = '<table class="w-full text-xs border-collapse bg-white"><thead><tr>';
     for (let c = range.s.c; c <= range.e.c; c++) {
@@ -8384,7 +8407,8 @@ function erRenderGrid() {
         const nameCell = ws[XLSX.utils.encode_cell({ r, c: colNama })];
         const name = String(nameCell && nameCell.v || '').trim();
         if (!name) continue;
-        const m = erFindStudent(name);
+        const nisnCell = colNisn !== -1 ? ws[XLSX.utils.encode_cell({ r, c: colNisn })] : null;
+        const m = erFindStudent(name, nisnCell && nisnCell.v !== undefined ? nisnCell.v : '');
         const st = m.student;
         erState.matchMap[r] = st ? st.id : null;
         if (st && m.confidence === 'exact') stats.exact++;
