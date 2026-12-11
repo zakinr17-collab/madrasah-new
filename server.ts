@@ -5121,18 +5121,27 @@ async function hydrate() {
     // detail stays in SQL until a teacher/student actually opens that exam.
     let stagedRows: any[] | null = null;
     let excludedArchiveRows = 0;
+    let bootBaseStripped: Record<string, any> = {};
+    const hydT0 = Date.now();
     try {
       const keyRes = await pool.query("SELECT key FROM app_store");
       const allKeys: string[] = keyRes.rows.map((r: any) => String(r.key));
+      // HYDRATION_SPEED_V1: ambil chunk secara paralel terbatas (pool maks 10)
+      // agar boot tidak menunggu puluhan query berurutan.
       const fetchValuesByKeys = async (keys: string[]) => {
-        const out: any[] = [];
-        for (let i = 0; i < keys.length; i += 400) {
-          const chunk = keys.slice(i, i + 400);
-          if (chunk.length === 0) continue;
-          const r = await pool.query("SELECT key, value FROM app_store WHERE key = ANY($1)", [chunk]);
-          out.push(...r.rows);
-        }
-        return out;
+        const chunks: string[][] = [];
+        for (let i = 0; i < keys.length; i += 400) chunks.push(keys.slice(i, i + 400));
+        const parts: any[][] = new Array(chunks.length);
+        let nextChunk = 0;
+        const worker = async () => {
+          while (nextChunk < chunks.length) {
+            const idx = nextChunk++;
+            const r = await pool.query("SELECT key, value FROM app_store WHERE key = ANY($1)", [chunks[idx]]);
+            parts[idx] = r.rows;
+          }
+        };
+        await Promise.all([worker(), worker(), worker(), worker()]);
+        return parts.flat();
       };
       const nonDeltaKeys = allKeys.filter((k) => !k.startsWith('delta::'));
       const baseRows = await fetchValuesByKeys(nonDeltaKeys);
@@ -5152,24 +5161,33 @@ async function hydrate() {
         return bootTenantSets.get(tenant)!;
       };
       const bootArchived = Object.values(bootIndex) as any[];
+      // HYDRATION_SPEED_V1: matcher sekali bangun untuk filter delta boot.
+      const bootMatcher = examArchiveBuildMatcher(bootArchived, bootSetFor);
       const isArchivedDeltaDbKey = (dbKey: string): boolean => {
         for (const storeName of EXAM_ARCHIVE_DETAIL_STORES) {
           const prefix = `delta::${storeName}::`;
           if (!dbKey.startsWith(prefix)) continue;
-          const itemKey = dbKey.substring(prefix.length);
-          for (const entry of bootArchived) {
-            const tenant = canonicalRealtimeTenant(entry?.tenant);
-            if (examArchiveKeyBelongs(itemKey, tenant, String(entry?.examId || ''), bootSetFor(tenant))) return true;
-          }
-          return false;
+          return bootMatcher(dbKey.substring(prefix.length));
         }
         return false;
       };
+      // HYDRATION_SPEED_V1: strip detail terarsip dari base row dan simpan
+      // hasilnya untuk ditulis balik ke SQL sesudah hidrasi, agar boot
+      // berikutnya tidak lagi mengambil+mengurai detail arsip dari base row.
+      for (const storeName of EXAM_ARCHIVE_DETAIL_STORES) {
+        const st = baseData[storeName];
+        if (!st || typeof st !== 'object') continue;
+        let n = 0;
+        for (const k of Object.keys(st)) if (bootMatcher(k)) { delete st[k]; n++; }
+        if (n > 0) bootBaseStripped[storeName] = st;
+      }
+      console.log(`[Hydration] staged keys=${allKeys.length} baseRows=${baseRows.length} baseStrippedStores=${Object.keys(bootBaseStripped).length} t=${Date.now() - hydT0}ms`);
       const deltaKeys = allKeys.filter((k) => k.startsWith('delta::'));
       const wantedDeltaKeys = deltaKeys.filter((k) => !isArchivedDeltaDbKey(k));
       excludedArchiveRows = deltaKeys.length - wantedDeltaKeys.length;
       const deltaRows = await fetchValuesByKeys(wantedDeltaKeys);
       stagedRows = [...baseRows, ...deltaRows];
+      console.log(`[Hydration] staged delta wanted=${wantedDeltaKeys.length} excluded=${excludedArchiveRows} fetched=${deltaRows.length} t=${Date.now() - hydT0}ms`);
     } catch (stagedErr: any) {
       console.warn('[Hydration] staged fetch failed, falling back to full fetch:', stagedErr?.message || stagedErr);
       stagedRows = null;
@@ -5227,9 +5245,27 @@ async function hydrate() {
     // NIS is only unique inside one madrasah. Never collapse students across tenants.
     students = dedupeStudentsByTenantAndNis(students || []);
     examArchiveIndex = dbData['examArchiveIndex'] && typeof dbData['examArchiveIndex'] === 'object' && !Array.isArray(dbData['examArchiveIndex']) ? dbData['examArchiveIndex'] : {}; // EXAM_DETAIL_ARCHIVE_V1
+    const stripT0 = Date.now();
     const strippedArchiveRecords = examArchiveStripArchivedFromDbData(dbData);
+    console.log(`[Hydration] strip archived records=${strippedArchiveRecords} t=${Date.now() - stripT0}ms`);
     if (excludedArchiveRows > 0 || strippedArchiveRecords > 0) {
       console.log(`[ExamArchive] Boot kept ${Object.keys(examArchiveIndex).length} archived exam(s) in SQL (${excludedArchiveRows} delta row(s) skipped, ${strippedArchiveRecords} base record(s) stripped).`);
+    }
+    // HYDRATION_SPEED_V1: tulis balik base row yang sudah ter-strip agar
+    // detail terarsip benar-benar keluar dari base row (tetap aman di delta
+    // row; muat ulang per ujian membaca delta row).
+    if (pool && Object.keys(bootBaseStripped).length > 0) {
+      try {
+        for (const [storeName, value] of Object.entries(bootBaseStripped)) {
+          await pool.query(`
+            INSERT INTO app_store (key, value) VALUES ($1, $2)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+          `, [storeName, JSON.stringify(value)]);
+        }
+        console.log(`[ExamArchive] Persisted stripped base row(s): ${Object.keys(bootBaseStripped).join(', ')}`);
+      } catch (persistErr: any) {
+        console.warn('[ExamArchive] Gagal menyimpan base row ter-strip:', persistErr?.message || persistErr);
+      }
     }
 
     // Merge database partitions back into active arrays on boot if fetched from database
@@ -16644,6 +16680,49 @@ function examArchiveKeyBelongs(itemKey: string, tenant: string, examId: string, 
   return false;
 }
 
+// HYDRATION_SPEED_V1: pencocok arsip cepat — kunci diurai SEKALI per itemKey
+// dan himpunan siswa per tenant dibangun sekali, bukan per pasangan
+// (itemKey x entri arsip) seperti jalur lama yang memblokir event loop
+// bermenit-menit saat boot.
+function examArchiveBuildMatcher(entries: any[], studentSetFor: (tenant: string) => Set<string>): (itemKey: string) => boolean {
+  const byTenant = new Map<string, Set<string>>();
+  const examTenants = new Map<string, string[]>();
+  for (const e of entries) {
+    const t = canonicalRealtimeTenant(e?.tenant);
+    const id = String(e?.examId || '');
+    if (!id) continue;
+    if (!byTenant.has(t)) byTenant.set(t, new Set<string>());
+    byTenant.get(t)!.add(id);
+    if (!examTenants.has(id)) examTenants.set(id, []);
+    examTenants.get(id)!.push(t);
+  }
+  const setCache = new Map<string, Set<string>>();
+  const setFor = (t: string): Set<string> => {
+    if (!setCache.has(t)) setCache.set(t, studentSetFor(t));
+    return setCache.get(t)!;
+  };
+  return (itemKey: string): boolean => {
+    const parsed = parseNamespacedExamStateKey(itemKey);
+    if (parsed) {
+      const set = byTenant.get(canonicalRealtimeTenant(parsed.tenant));
+      return !!set && set.has(parsed.examId);
+    }
+    // Kunci legacy studentId_examId / examId_studentId: coba setiap posisi '_'
+    // agar examId yang mengandung '_' tetap cocok seperti jalur lama.
+    for (let i = itemKey.indexOf('_'); i !== -1; i = itemKey.indexOf('_', i + 1)) {
+      const suffixExam = itemKey.slice(i + 1);
+      const suffixStudent = itemKey.slice(0, i);
+      const st = examTenants.get(suffixExam);
+      if (st) for (const t of st) if (setFor(t).has(suffixStudent)) return true;
+      const prefixExam = itemKey.slice(0, i);
+      const prefixStudent = itemKey.slice(i + 1);
+      const pt = examTenants.get(prefixExam);
+      if (pt) for (const t of pt) if (setFor(t).has(prefixStudent)) return true;
+    }
+    return false;
+  };
+}
+
 function examArchiveTenantStudentSet(tenant: string): Set<string> {
   return new Set(examCleanupTenantStudentIds(tenant));
 }
@@ -16651,18 +16730,17 @@ function examArchiveTenantStudentSet(tenant: string): Set<string> {
 function examArchiveStripArchivedFromDbData(dbData: Record<string, any>): number {
   const entries = Object.values(examArchiveIndex || {}) as any[];
   if (entries.length === 0) return 0;
+  // HYDRATION_SPEED_V1: matcher sekali bangun (dulu himpunan siswa dibangun
+  // ulang untuk setiap pasangan kunci x entri arsip).
+  const matchesArchived = examArchiveBuildMatcher(entries, examArchiveTenantStudentSet);
   let stripped = 0;
   for (const storeName of EXAM_ARCHIVE_DETAIL_STORES) {
     const store = dbData[storeName];
     if (!store || typeof store !== 'object') continue;
     for (const itemKey of Object.keys(store)) {
-      for (const entry of entries) {
-        const tenant = canonicalRealtimeTenant(entry?.tenant);
-        if (examArchiveKeyBelongs(itemKey, tenant, String(entry?.examId || ''), examArchiveTenantStudentSet(tenant))) {
-          delete store[itemKey];
-          stripped++;
-          break;
-        }
+      if (matchesArchived(itemKey)) {
+        delete store[itemKey];
+        stripped++;
       }
     }
   }
