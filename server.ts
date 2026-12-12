@@ -16672,6 +16672,7 @@ const SQL_DELTA_TABLES: Record<string, string> = {
   studentLivecamFrames: 'student_livecam_frames',
 };
 let sqlTablesReady = false;
+let sqlSchemaPrefix = ''; // 'madrasah_tables.' bila schema sendiri berhasil dibuat
 let sqlTablesBackfillStarted = false;
 const sqlCollectionHashes = new Map<string, Map<string, string>>();
 const sqlDirtyStores = new Set<string>();
@@ -16694,25 +16695,37 @@ function sqlHashString(s: string): string {
 
 async function sqlTablesEnsureSchema(): Promise<void> {
   if (!pool || sqlTablesReady) return;
+  // Schema sendiri: user aplikasi yang bisa GRANT biasanya pemilik database
+  // dan bisa membuat schema miliknya, melewati izin schema public yang
+  // ternyata tetap menolak CREATE TABLE sesudah GRANT (log 12 Des 09:27).
+  if (!sqlSchemaPrefix) {
+    try {
+      await pool.query('CREATE SCHEMA IF NOT EXISTS madrasah_tables');
+      sqlSchemaPrefix = 'madrasah_tables.';
+      console.log('[SqlTables] Schema madrasah_tables siap.');
+    } catch (err: any) {
+      console.warn('[SqlTables] Buat schema madrasah_tables gagal, coba schema public:', err?.message || err);
+    }
+  }
   const statements: string[] = [];
   for (const def of SQL_COLLECTION_DEFS) {
     const cols = def.columns.map((c) => `${c.name} TEXT NOT NULL DEFAULT ''`).join(', ');
     statements.push(
-      `CREATE TABLE IF NOT EXISTS ${def.table} (item_key TEXT PRIMARY KEY, ${cols}, data JSONB, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`
+      `CREATE TABLE IF NOT EXISTS ${sqlSchemaPrefix}${def.table} (item_key TEXT PRIMARY KEY, ${cols}, data JSONB, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`
     );
     for (const idx of def.indexes) {
       statements.push(
-        `CREATE INDEX IF NOT EXISTS idx_${def.table}_${idx.join('_')} ON ${def.table} (${idx.join(', ')})`
+        `CREATE INDEX IF NOT EXISTS idx_${def.table}_${idx.join('_')} ON ${sqlSchemaPrefix}${def.table} (${idx.join(', ')})`
       );
     }
   }
   for (const table of Object.values(SQL_DELTA_TABLES)) {
     statements.push(
-      `CREATE TABLE IF NOT EXISTS ${table} (item_key TEXT PRIMARY KEY, tenant TEXT NOT NULL DEFAULT '', student_id TEXT NOT NULL DEFAULT '', exam_id TEXT NOT NULL DEFAULT '', data JSONB, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`
+      `CREATE TABLE IF NOT EXISTS ${sqlSchemaPrefix}${table} (item_key TEXT PRIMARY KEY, tenant TEXT NOT NULL DEFAULT '', student_id TEXT NOT NULL DEFAULT '', exam_id TEXT NOT NULL DEFAULT '', data JSONB, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`
     );
-    statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_tenant_exam ON ${table} (tenant, exam_id)`);
-    statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_exam ON ${table} (exam_id)`);
-    statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_student ON ${table} (student_id)`);
+    statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_tenant_exam ON ${sqlSchemaPrefix}${table} (tenant, exam_id)`);
+    statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_exam ON ${sqlSchemaPrefix}${table} (exam_id)`);
+    statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_student ON ${sqlSchemaPrefix}${table} (student_id)`);
   }
   let grantSelfTried = false;
   for (const sql of statements) {
@@ -16740,7 +16753,7 @@ async function sqlTablesEnsureSchema(): Promise<void> {
           const r = await pool.query('SELECT current_user AS u, current_database() AS d');
           who = ` user=${r.rows[0]?.u} database=${r.rows[0]?.d}`;
         } catch {}
-        console.warn(`[SqlTables] Izin CREATE ditolak (permission denied for schema public).${who} Jalankan sebagai admin: GRANT CREATE ON SCHEMA public TO <user aplikasi>; lalu tunggu rekonsiliasi 10 menit atau restart.`);
+        console.warn(`[SqlTables] Izin CREATE ditolak pada: ${sql.slice(0, 90)}...${who} Jalankan sebagai admin: GRANT CREATE ON SCHEMA public TO <user aplikasi>; lalu tunggu rekonsiliasi 10 menit atau restart.`);
         return;
       }
       throw err;
@@ -16785,7 +16798,7 @@ async function sqlUpsertCollectionRows(def: SqlCollectionDef, rows: { key: strin
     });
     const updates = [...colNames, 'data'].map((c) => `${c} = EXCLUDED.${c}`).join(', ');
     await pool.query(
-      `INSERT INTO ${def.table} (item_key, ${colNames.join(', ')}, data) VALUES ${valueRows.join(', ')}
+      `INSERT INTO ${sqlSchemaPrefix}${def.table} (item_key, ${colNames.join(', ')}, data) VALUES ${valueRows.join(', ')}
        ON CONFLICT (item_key) DO UPDATE SET ${updates}, updated_at = now()`,
       params
     );
@@ -16803,13 +16816,13 @@ async function sqlSyncCollection(def: SqlCollectionDef, value: any, full: boolea
     toUpsert = rows.filter((row) => prev.get(row.key) !== hashes.get(row.key));
     toDelete = Array.from(prev.keys()).filter((k) => !hashes.has(k));
   } else if (full) {
-    const existing = await pool.query(`SELECT item_key FROM ${def.table}`);
+    const existing = await pool.query(`SELECT item_key FROM ${sqlSchemaPrefix}${def.table}`);
     const existingKeys = new Set<string>(existing.rows.map((r: any) => String(r.item_key)));
     toDelete = Array.from(existingKeys).filter((k) => !hashes.has(k));
   }
   if (toUpsert.length > 0) await sqlUpsertCollectionRows(def, toUpsert);
   for (let i = 0; i < toDelete.length; i += 500) {
-    await pool.query(`DELETE FROM ${def.table} WHERE item_key = ANY($1)`, [toDelete.slice(i, i + 500)]);
+    await pool.query(`DELETE FROM ${sqlSchemaPrefix}${def.table} WHERE item_key = ANY($1)`, [toDelete.slice(i, i + 500)]);
   }
   sqlCollectionHashes.set(def.store, hashes);
   return { upserted: toUpsert.length, deleted: toDelete.length, total: rows.length };
@@ -16862,9 +16875,9 @@ async function sqlMirrorDeltaBatch(items: DeltaBatchWrite[]): Promise<void> {
       });
       await pool.query(
         `WITH incoming(item_key, tenant, student_id, exam_id, data, should_delete) AS (VALUES ${valueRows.join(', ')}),
-         deleted AS (DELETE FROM ${table} target USING incoming source
+         deleted AS (DELETE FROM ${sqlSchemaPrefix}${table} target USING incoming source
                      WHERE source.should_delete = TRUE AND target.item_key = source.item_key)
-         INSERT INTO ${table} (item_key, tenant, student_id, exam_id, data)
+         INSERT INTO ${sqlSchemaPrefix}${table} (item_key, tenant, student_id, exam_id, data)
          SELECT item_key, tenant, student_id, exam_id, data FROM incoming WHERE should_delete = FALSE
          ON CONFLICT (item_key) DO UPDATE SET tenant = EXCLUDED.tenant, student_id = EXCLUDED.student_id,
            exam_id = EXCLUDED.exam_id, data = EXCLUDED.data, updated_at = now()`,
@@ -16914,7 +16927,7 @@ async function sqlBackfillDeltaStore(storeName: string): Promise<{ table: number
   const prefix = `delta::${storeName}::`;
   const keyRes = await pool.query(`SELECT key FROM app_store WHERE key LIKE $1`, [prefix + '%']);
   const sourceKeys: string[] = keyRes.rows.map((r: any) => String(r.key));
-  const countRes = await pool.query(`SELECT COUNT(*)::int AS n FROM ${table}`);
+  const countRes = await pool.query(`SELECT COUNT(*)::int AS n FROM ${sqlSchemaPrefix}${table}`);
   const tableCount = Number(countRes.rows[0]?.n || 0);
   if (tableCount === sourceKeys.length) return { table: tableCount, source: sourceKeys.length };
   // Ambil nilai per chunk paralel terbatas, upsert per chunk, beri napas
@@ -16937,12 +16950,12 @@ async function sqlBackfillDeltaStore(storeName: string): Promise<{ table: number
   };
   await Promise.all([worker(), worker(), worker(), worker()]);
   const sourceItemKeys = new Set(sourceKeys.map((k) => k.substring(prefix.length)));
-  const existing = await pool.query(`SELECT item_key FROM ${table}`);
+  const existing = await pool.query(`SELECT item_key FROM ${sqlSchemaPrefix}${table}`);
   const extras = existing.rows.map((r: any) => String(r.item_key)).filter((k: string) => !sourceItemKeys.has(k));
   for (let i = 0; i < extras.length; i += 500) {
-    await pool.query(`DELETE FROM ${table} WHERE item_key = ANY($1)`, [extras.slice(i, i + 500)]);
+    await pool.query(`DELETE FROM ${sqlSchemaPrefix}${table} WHERE item_key = ANY($1)`, [extras.slice(i, i + 500)]);
   }
-  const after = await pool.query(`SELECT COUNT(*)::int AS n FROM ${table}`);
+  const after = await pool.query(`SELECT COUNT(*)::int AS n FROM ${sqlSchemaPrefix}${table}`);
   return { table: Number(after.rows[0]?.n || 0), source: sourceKeys.length };
 }
 
