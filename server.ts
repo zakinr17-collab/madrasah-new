@@ -2359,28 +2359,42 @@ function executeWrite() {
     const dataString = JSON.stringify(sanitizeStoreForDisk(store), null, 2);
     const encryptedData = encryptLocalStore(dataString);
     
-    // 1. Write to temp file first to prevent corruption
-    fs.writeFile(tempFile, encryptedData, "utf-8", (err) => {
-      if (err) {
-        console.error("[Disk-Write] Error writing temp local store:", err);
+    // OFFLINE_DELTA_PERSIST_V1: tulis temp + fsync sebelum rename atomik,
+    // lalu fsync direktori sesudah rename, supaya jawaban ujian benar-benar
+    // sampai ke disk walau proses mati mendadak (kill -9 / listrik padam).
+    fs.open(tempFile, "w", (openErr, fd) => {
+      if (openErr) {
+        console.error("[Disk-Write] Error opening temp local store:", openErr);
         return;
       }
-      
-      // 2. Rename temp file to active file
-      fs.rename(tempFile, LOCAL_STORE_FILE, (renameErr) => {
-        if (renameErr) {
-          console.error("[Disk-Write] Error renaming temp to active local store:", renameErr);
+      fs.write(fd, encryptedData, (writeErr) => {
+        if (writeErr) {
+          console.error("[Disk-Write] Error writing temp local store:", writeErr);
+          fs.close(fd, () => {});
           return;
         }
-
-        // 3. Write backup copy asynchronously AFTER active file succeeds
-        if (hasData) {
-          fs.writeFile(backupFile, encryptedData, "utf-8", (backupErr) => {
-            if (backupErr) {
-              console.error("[Disk-Write] Failed to save backup copy:", backupErr.message);
-            }
+        fs.fsync(fd, (fsyncErr) => {
+          if (fsyncErr) console.error("[Disk-Write] fsync temp local store gagal:", fsyncErr.message);
+          fs.close(fd, () => {
+            fs.rename(tempFile, LOCAL_STORE_FILE, (renameErr) => {
+              if (renameErr) {
+                console.error("[Disk-Write] Error renaming temp to active local store:", renameErr);
+                return;
+              }
+              fs.open(path.dirname(LOCAL_STORE_FILE), "r", (dirErr, dirFd) => {
+                if (dirErr) return;
+                fs.fsync(dirFd, () => fs.close(dirFd, () => {}));
+              });
+              if (hasData) {
+                fs.writeFile(backupFile, encryptedData, "utf-8", (backupErr) => {
+                  if (backupErr) {
+                    console.error("[Disk-Write] Failed to save backup copy:", backupErr.message);
+                  }
+                });
+              }
+            });
           });
-        }
+        });
       });
     });
   } catch (e) {
@@ -2441,8 +2455,19 @@ function executeWriteSync() {
   try {
     const dataString = JSON.stringify(sanitizeStoreForDisk(store), null, 2);
     const encryptedData = encryptLocalStore(dataString);
-    fs.writeFileSync(tempFile, encryptedData, "utf-8");
+    // OFFLINE_DELTA_PERSIST_V1: fsync temp sebelum rename + fsync direktori.
+    const fd = fs.openSync(tempFile, "w");
+    try {
+      fs.writeSync(fd, encryptedData);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tempFile, LOCAL_STORE_FILE);
+    try {
+      const dirFd = fs.openSync(path.dirname(LOCAL_STORE_FILE), "r");
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    } catch (_) {}
     if (hasData) {
       fs.writeFileSync(backupFile, encryptedData, "utf-8");
     }
@@ -17102,7 +17127,34 @@ async function saveDeltaBatchDb(items: DeltaBatchWrite[]) {
     if (dbInitPromise) await dbInitPromise;
     if (!pool || isDbQuotaExceeded) throw new Error('ONLINE_DATABASE_UNAVAILABLE: cannot persist atomic delta batch');
   }
-  if (!pool || isDbQuotaExceeded) return;
+  if (!pool || isDbQuotaExceeded) {
+    // OFFLINE_DELTA_PERSIST_V1: tanpa pool Postgres, jawaban/sesi ujian
+    // sebelumnya hanya hidup di RAM sampai shutdown rapi. Sekarang setiap
+    // batch delta disinkronkan ke local store dan memicu penulisan disk
+    // ter-throttle yang sudah ada (maksimal sekali per 3 detik, async di
+    // latar, temp+rename atomik+.backup+fsync). Kegagalan tulis dicatat
+    // writeLocalStore/executeWrite dan tidak membuat endpoint jawaban error.
+    if (!isOnlineMode) {
+      try {
+        const store = readLocalStore();
+        for (const item of deduped.values()) {
+          if (!store[item.storeName] || typeof store[item.storeName] !== 'object') {
+            store[item.storeName] = {};
+          }
+          if (item.value === null || item.value === undefined) {
+            delete store[item.storeName][item.itemKey];
+          } else {
+            store[item.storeName][item.itemKey] = item.value;
+          }
+          updatePersistedDeltaSnapshot(item.storeName, item.itemKey, item.value);
+        }
+        writeLocalStore(store);
+      } catch (offlinePersistErr: any) {
+        console.error('[OfflineDelta] Gagal memicu penulisan local_store:', offlinePersistErr?.message || offlinePersistErr);
+      }
+    }
+    return;
+  }
 
   const dbKeys = Array.from(deduped.keys());
   await runWithDbKeyLocks(dbKeys, async () => {
