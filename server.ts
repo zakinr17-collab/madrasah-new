@@ -16714,10 +16714,22 @@ async function sqlTablesEnsureSchema(): Promise<void> {
     statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_exam ON ${table} (exam_id)`);
     statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_student ON ${table} (student_id)`);
   }
+  let grantSelfTried = false;
   for (const sql of statements) {
     try {
       await pool.query(sql);
     } catch (err: any) {
+      if (err?.code === '42501' && !grantSelfTried) {
+        // Bila user aplikasi pemilik database, ia bisa memberi izin CREATE
+        // ke dirinya sendiri — sembuh tanpa campur tangan admin.
+        grantSelfTried = true;
+        try {
+          await pool.query('GRANT CREATE ON SCHEMA public TO CURRENT_USER');
+          console.log('[SqlTables] GRANT CREATE ke user aplikasi berhasil (pemilik database).');
+          await pool.query(sql);
+          continue;
+        } catch {}
+      }
       if (err?.code === '42501') {
         // User aplikasi tidak punya CREATE di schema public (bawaan
         // PostgreSQL 15+; app_store dulu dibuat admin). Jangan gagal total:
