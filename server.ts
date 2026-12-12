@@ -16715,7 +16715,24 @@ async function sqlTablesEnsureSchema(): Promise<void> {
     statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_student ON ${table} (student_id)`);
   }
   for (const sql of statements) {
-    await pool.query(sql);
+    try {
+      await pool.query(sql);
+    } catch (err: any) {
+      if (err?.code === '42501') {
+        // User aplikasi tidak punya CREATE di schema public (bawaan
+        // PostgreSQL 15+; app_store dulu dibuat admin). Jangan gagal total:
+        // tandai terblokir, rekonsiliasi berkala mencoba lagi sesudah king
+        // memberi GRANT, tanpa perlu redeploy.
+        let who = '';
+        try {
+          const r = await pool.query('SELECT current_user AS u, current_database() AS d');
+          who = ` user=${r.rows[0]?.u} database=${r.rows[0]?.d}`;
+        } catch {}
+        console.warn(`[SqlTables] Izin CREATE ditolak (permission denied for schema public).${who} Jalankan sebagai admin: GRANT CREATE ON SCHEMA public TO <user aplikasi>; lalu tunggu rekonsiliasi 10 menit atau restart.`);
+        return;
+      }
+      throw err;
+    }
   }
   sqlTablesReady = true;
   console.log(`[SqlTables] Skema siap: ${SQL_COLLECTION_DEFS.length} tabel koleksi + ${Object.keys(SQL_DELTA_TABLES).length} tabel delta berindeks.`);
@@ -16924,8 +16941,19 @@ function sqlTablesBackfillAndVerify(): void {
   sqlTablesBackfillStarted = true;
   void (async () => {
     const t0 = Date.now();
+    // Rekonsiliasi berkala untuk store dirty (mirror gagal / antrean meluap /
+    // skema terblokir izin). Dipasang sebelum backfill agar tetap jalan
+    // walau backfill berhenti di tengah.
+    const timer = setInterval(() => { void sqlTablesReconcileDirty(); }, 10 * 60 * 1000);
+    if (timer.unref) timer.unref();
     try {
       await sqlTablesEnsureSchema();
+      if (!sqlTablesReady) {
+        for (const def of SQL_COLLECTION_DEFS) sqlDirtyStores.add(def.store);
+        for (const storeName of Object.keys(SQL_DELTA_TABLES)) sqlDirtyStores.add(storeName);
+        console.warn('[SqlTables] Skema belum bisa dibuat; semua store ditandai dirty untuk rekonsiliasi.');
+        return;
+      }
       for (const def of SQL_COLLECTION_DEFS) {
         try {
           const value = getMemoryKeyValue(def.store);
@@ -16953,14 +16981,13 @@ function sqlTablesBackfillAndVerify(): void {
     } catch (err: any) {
       console.warn('[SqlTables] Backfill gagal:', err?.message || err);
     }
-    // Rekonsiliasi berkala untuk store dirty (mirror gagal / antrean meluap).
-    const timer = setInterval(() => { void sqlTablesReconcileDirty(); }, 10 * 60 * 1000);
-    if (timer.unref) timer.unref();
   })();
 }
 
 async function sqlTablesReconcileDirty(): Promise<void> {
   if (!pool || sqlDirtyStores.size === 0) return;
+  await sqlTablesEnsureSchema();
+  if (!sqlTablesReady) return; // izin CREATE belum diberikan; coba lagi nanti
   for (const store of Array.from(sqlDirtyStores)) {
     try {
       const def = SQL_COLLECTION_DEFS.find((d) => d.store === store);
