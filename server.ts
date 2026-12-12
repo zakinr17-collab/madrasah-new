@@ -3095,6 +3095,9 @@ async function saveData(key: string, value: any, immediate = true) {
     else scheduleDbWrite(key);
   }
 
+  // SQL_TABLES_V1: cermin koleksi ke tabel berindeks (latar, tak melempar).
+  sqlTablesMirrorCollection(key, value);
+
   // 2. Broadcast state update after persistence
   try {
     broadcastStateUpdate(key);
@@ -3163,6 +3166,9 @@ async function saveDataBatch(items: { key: string; value: any }[], immediate = t
     }
     throw err;
   }
+
+  // SQL_TABLES_V1: cermin koleksi batch ke tabel berindeks (latar).
+  for (const item of normalizedItems) sqlTablesMirrorCollection(item.key, item.value);
 
   try {
     normalizedItems.forEach((item) => broadcastStateUpdate(item.key));
@@ -5340,6 +5346,7 @@ async function hydrate() {
     console.log(`[ExamArchive] Hot exam detail in memory: answers=${Object.keys(studentExamAnswers || {}).length}, questions=${Object.keys(studentExamQuestions || {}).length}, master=${Object.keys(studentExamMasterQuestions || {}).length}, violationLogs=${Object.keys(examViolationLogs || {}).length}, archivedExams=${Object.keys(examArchiveIndex || {}).length}.`);
     scheduleExamDetailArchiver(); // EXAM_DETAIL_ARCHIVE_V1
     hasHydratedPersistentState = true;
+    sqlTablesBackfillAndVerify(); // SQL_TABLES_V1: latar, sesudah ready
 
     try {
       await runOneTimeMigrations();
@@ -16514,6 +16521,466 @@ app.get("/api/exams/:examId/monitor", requireAuth, requireRole(['teacher', 'guru
 
 type DeltaBatchWrite = { storeName: string; itemKey: string; value: any };
 
+// SQL_TABLES_V1 — migrasi bertahap dari app_store (kunci -> JSON utuh) ke
+// tabel SQL asli berindeks. Fase 1: skema + backfill + dual-write + cek
+// paritas. app_store tetap sumber kebenaran; tabel adalah cermin yang
+// terverifikasi jumlahnya. Baca dari tabel dimulai fase 2/3 sesudah paritas
+// terbukti di produksi. Dual-write delta diantrekan dan di-flush berkala
+// agar jalur siswa (kirim jawaban) tidak menambah round-trip per siswa.
+type SqlTableColumn = { name: string; extract: (item: any) => string };
+type SqlCollectionDef = {
+  store: string;
+  table: string;
+  columns: SqlTableColumn[];
+  indexes: string[][];
+  tenantScopedKey?: boolean;
+};
+const sqlTenantOf = (item: any): string =>
+  canonicalRealtimeTenant(item?.madrasahId || item?.madrasahSlug || item?.tenantId || 'default');
+const sqlStr = (v: any): string => (v === undefined || v === null ? '' : String(v));
+const SQL_COLLECTION_DEFS: SqlCollectionDef[] = [
+  { store: 'students', table: 'students', tenantScopedKey: true,
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'nisn', extract: (i) => sqlStr(i?.nisn || i?.nis) },
+      { name: 'class_id', extract: (i) => sqlStr(i?.classId || i?.kelasId || i?.class_id) },
+      { name: 'name', extract: (i) => sqlStr(i?.name || i?.nama) },
+    ],
+    indexes: [['tenant', 'class_id'], ['nisn'], ['tenant', 'nisn']] },
+  { store: 'teachers', table: 'teachers', tenantScopedKey: true,
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'username', extract: (i) => sqlStr(i?.username || i?.email) },
+    ],
+    indexes: [['tenant'], ['username']] },
+  { store: 'classes', table: 'classes', tenantScopedKey: true,
+    columns: [{ name: 'tenant', extract: sqlTenantOf }], indexes: [['tenant']] },
+  { store: 'subjects', table: 'subjects', tenantScopedKey: true,
+    columns: [{ name: 'tenant', extract: sqlTenantOf }], indexes: [['tenant']] },
+  { store: 'exams', table: 'exams', tenantScopedKey: true,
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'exam_date', extract: (i) => sqlStr(i?.date || i?.examDate) },
+    ],
+    indexes: [['tenant', 'exam_date']] },
+  { store: 'questions', table: 'questions',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'code', extract: (i) => sqlStr(i?.code).trim().toLowerCase() },
+      { name: 'subject_id', extract: (i) => sqlStr(i?.subjectId || i?.subject_id) },
+      { name: 'class_id', extract: (i) => sqlStr(i?.classId || i?.class_id) },
+    ],
+    indexes: [['code'], ['tenant', 'code'], ['subject_id']] },
+  { store: 'questionBankGroups', table: 'question_bank_groups',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'code', extract: (i) => sqlStr(i?.code).trim().toLowerCase() },
+      { name: 'subject_id', extract: (i) => sqlStr(i?.subjectId) },
+      { name: 'class_id', extract: (i) => sqlStr(i?.classId) },
+    ],
+    indexes: [['tenant', 'code'], ['code']] },
+  { store: 'questionBankCollections', table: 'question_bank_collections',
+    columns: [{ name: 'tenant', extract: sqlTenantOf }], indexes: [['tenant']] },
+  { store: 'grades', table: 'grades',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'student_id', extract: (i) => sqlStr(i?.studentId) },
+      { name: 'class_id', extract: (i) => sqlStr(i?.classId) },
+      { name: 'subject_name', extract: (i) => sqlStr(i?.subjectName || i?.subject) },
+      { name: 'category', extract: (i) => sqlStr(i?.category) },
+    ],
+    indexes: [['class_id', 'subject_name'], ['student_id'], ['tenant', 'class_id', 'subject_name', 'category']] },
+  { store: 'rooms', table: 'rooms', tenantScopedKey: true,
+    columns: [{ name: 'tenant', extract: sqlTenantOf }], indexes: [['tenant']] },
+  { store: 'schedules', table: 'schedules', tenantScopedKey: true,
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'class_id', extract: (i) => sqlStr(i?.classId) },
+    ],
+    indexes: [['tenant', 'class_id']] },
+  { store: 'attendance', table: 'attendance',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'student_id', extract: (i) => sqlStr(i?.studentId) },
+      { name: 'att_date', extract: (i) => sqlStr(i?.date || i?.tanggal) },
+      { name: 'class_id', extract: (i) => sqlStr(i?.classId) },
+    ],
+    indexes: [['student_id', 'att_date'], ['class_id', 'att_date']] },
+  { store: 'teacherAttendance', table: 'teacher_attendance',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'teacher_id', extract: (i) => sqlStr(i?.teacherId || i?.guruId) },
+      { name: 'att_date', extract: (i) => sqlStr(i?.date || i?.tanggal) },
+    ],
+    indexes: [['teacher_id', 'att_date']] },
+  { store: 'journals', table: 'journals',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'teacher_id', extract: (i) => sqlStr(i?.teacherId || i?.guruId) },
+      { name: 'class_id', extract: (i) => sqlStr(i?.classId) },
+      { name: 'journal_date', extract: (i) => sqlStr(i?.date || i?.tanggal) },
+    ],
+    indexes: [['teacher_id', 'journal_date'], ['class_id', 'journal_date']] },
+  { store: 'chats', table: 'chats',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'room_id', extract: (i) => sqlStr(i?.roomId || i?.channelId || i?.groupId) },
+    ],
+    indexes: [['room_id']] },
+  { store: 'madrasahs', table: 'madrasahs',
+    columns: [{ name: 'slug', extract: (i) => sqlStr(i?.slug) }],
+    indexes: [['slug']] },
+  { store: 'lkpdList', table: 'lkpd_list',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'subject_id', extract: (i) => sqlStr(i?.subjectId) },
+    ],
+    indexes: [['tenant', 'subject_id']] },
+  { store: 'calendarEvents', table: 'calendar_events', tenantScopedKey: true,
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'event_date', extract: (i) => sqlStr(i?.date || i?.startDate) },
+    ],
+    indexes: [['tenant', 'event_date']] },
+  { store: 'generatedExams', table: 'generated_exams',
+    columns: [{ name: 'tenant', extract: sqlTenantOf }], indexes: [['tenant']] },
+  { store: 'savedRosters', table: 'saved_rosters',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'class_id', extract: (i) => sqlStr(i?.classId) },
+    ],
+    indexes: [['class_id']] },
+  { store: 'childguardLogs', table: 'childguard_logs',
+    columns: [
+      { name: 'tenant', extract: sqlTenantOf },
+      { name: 'student_id', extract: (i) => sqlStr(i?.studentId) },
+    ],
+    indexes: [['student_id']] },
+];
+const SQL_DELTA_TABLES: Record<string, string> = {
+  studentExamAnswers: 'student_exam_answers',
+  studentExamQuestions: 'student_exam_questions',
+  studentExamMasterQuestions: 'student_exam_master_questions',
+  studentExamGrades: 'student_exam_grades',
+  studentTabSwitches: 'student_tab_switches',
+  studentOutOfTab: 'student_out_of_tab',
+  completedExams: 'completed_exams',
+  forceFinishedExams: 'force_finished_exams',
+  blockedStudents: 'blocked_students',
+  activeExamSessions: 'active_exam_sessions',
+  examViolationLogs: 'exam_violation_logs',
+  studentLivecamFrames: 'student_livecam_frames',
+};
+let sqlTablesReady = false;
+let sqlTablesBackfillStarted = false;
+const sqlCollectionHashes = new Map<string, Map<string, string>>();
+const sqlDirtyStores = new Set<string>();
+let sqlMirrorQueue: DeltaBatchWrite[] = [];
+let sqlMirrorTimer: any = null;
+let sqlCollectionSyncChain: Promise<void> = Promise.resolve();
+
+function sqlHashString(s: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36) + ':' + s.length;
+}
+
+async function sqlTablesEnsureSchema(): Promise<void> {
+  if (!pool || sqlTablesReady) return;
+  const statements: string[] = [];
+  for (const def of SQL_COLLECTION_DEFS) {
+    const cols = def.columns.map((c) => `${c.name} TEXT NOT NULL DEFAULT ''`).join(', ');
+    statements.push(
+      `CREATE TABLE IF NOT EXISTS ${def.table} (item_key TEXT PRIMARY KEY, ${cols}, data JSONB, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`
+    );
+    for (const idx of def.indexes) {
+      statements.push(
+        `CREATE INDEX IF NOT EXISTS idx_${def.table}_${idx.join('_')} ON ${def.table} (${idx.join(', ')})`
+      );
+    }
+  }
+  for (const table of Object.values(SQL_DELTA_TABLES)) {
+    statements.push(
+      `CREATE TABLE IF NOT EXISTS ${table} (item_key TEXT PRIMARY KEY, tenant TEXT NOT NULL DEFAULT '', student_id TEXT NOT NULL DEFAULT '', exam_id TEXT NOT NULL DEFAULT '', data JSONB, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`
+    );
+    statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_tenant_exam ON ${table} (tenant, exam_id)`);
+    statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_exam ON ${table} (exam_id)`);
+    statements.push(`CREATE INDEX IF NOT EXISTS idx_${table}_student ON ${table} (student_id)`);
+  }
+  for (const sql of statements) {
+    await pool.query(sql);
+  }
+  sqlTablesReady = true;
+  console.log(`[SqlTables] Skema siap: ${SQL_COLLECTION_DEFS.length} tabel koleksi + ${Object.keys(SQL_DELTA_TABLES).length} tabel delta berindeks.`);
+}
+
+function sqlCollectionRows(def: SqlCollectionDef, value: any): { key: string; item: any; json: string }[] {
+  if (!Array.isArray(value)) return [];
+  const rows: { key: string; item: any; json: string }[] = [];
+  const seen = new Map<string, number>();
+  for (const item of value) {
+    const json = JSON.stringify(item === undefined ? null : item);
+    let base = item && typeof item === 'object' && item.id !== undefined && item.id !== null && String(item.id) !== ''
+      ? String(item.id)
+      : 'h:' + sqlHashString(json);
+    if (def.tenantScopedKey) base = sqlTenantOf(item) + '::' + base;
+    const n = (seen.get(base) || 0) + 1;
+    seen.set(base, n);
+    rows.push({ key: n > 1 ? `${base}#${n}` : base, item, json });
+  }
+  return rows;
+}
+
+async function sqlUpsertCollectionRows(def: SqlCollectionDef, rows: { key: string; item: any; json: string }[]): Promise<void> {
+  const colNames = def.columns.map((c) => c.name);
+  for (let i = 0; i < rows.length; i += 200) {
+    const chunk = rows.slice(i, i + 200);
+    const params: any[] = [];
+    const valueRows = chunk.map((row, idx) => {
+      const width = 2 + colNames.length;
+      const offset = idx * width;
+      params.push(row.key);
+      for (const col of def.columns) params.push(col.extract(row.item));
+      params.push(row.json);
+      const placeholders = Array.from({ length: width }, (_, j) =>
+        j === width - 1 ? `$${offset + j + 1}::jsonb` : `$${offset + j + 1}::text`
+      );
+      return `(${placeholders.join(', ')})`;
+    });
+    const updates = [...colNames, 'data'].map((c) => `${c} = EXCLUDED.${c}`).join(', ');
+    await pool.query(
+      `INSERT INTO ${def.table} (item_key, ${colNames.join(', ')}, data) VALUES ${valueRows.join(', ')}
+       ON CONFLICT (item_key) DO UPDATE SET ${updates}, updated_at = now()`,
+      params
+    );
+  }
+}
+
+async function sqlSyncCollection(def: SqlCollectionDef, value: any, full: boolean): Promise<{ upserted: number; deleted: number; total: number }> {
+  const rows = sqlCollectionRows(def, value);
+  const hashes = new Map<string, string>();
+  for (const row of rows) hashes.set(row.key, sqlHashString(row.json));
+  const prev = sqlCollectionHashes.get(def.store);
+  let toUpsert = rows;
+  let toDelete: string[] = [];
+  if (!full && prev) {
+    toUpsert = rows.filter((row) => prev.get(row.key) !== hashes.get(row.key));
+    toDelete = Array.from(prev.keys()).filter((k) => !hashes.has(k));
+  } else if (full) {
+    const existing = await pool.query(`SELECT item_key FROM ${def.table}`);
+    const existingKeys = new Set<string>(existing.rows.map((r: any) => String(r.item_key)));
+    toDelete = Array.from(existingKeys).filter((k) => !hashes.has(k));
+  }
+  if (toUpsert.length > 0) await sqlUpsertCollectionRows(def, toUpsert);
+  for (let i = 0; i < toDelete.length; i += 500) {
+    await pool.query(`DELETE FROM ${def.table} WHERE item_key = ANY($1)`, [toDelete.slice(i, i + 500)]);
+  }
+  sqlCollectionHashes.set(def.store, hashes);
+  return { upserted: toUpsert.length, deleted: toDelete.length, total: rows.length };
+}
+
+// Dipanggil dari saveData/saveDataBatch sesudah tulis app_store berhasil.
+// Tidak pernah melempar ke pemanggil: app_store tetap sumber kebenaran fase 1.
+function sqlTablesMirrorCollection(store: string, value: any): void {
+  const def = SQL_COLLECTION_DEFS.find((d) => d.store === store);
+  if (!def || !pool || isRestoring) return;
+  sqlCollectionSyncChain = sqlCollectionSyncChain.then(async () => {
+    try {
+      await sqlTablesEnsureSchema();
+      await sqlSyncCollection(def, value, false);
+      sqlDirtyStores.delete(store);
+    } catch (err: any) {
+      sqlDirtyStores.add(store);
+      console.warn(`[SqlTables] Mirror koleksi ${store} gagal (ditandai dirty):`, err?.message || err);
+    }
+  });
+}
+
+function sqlDeltaRowMeta(itemKey: string): { tenant: string; studentId: string; examId: string } {
+  const parsed = parseNamespacedExamStateKey(itemKey);
+  if (parsed) {
+    return { tenant: canonicalRealtimeTenant(parsed.tenant), studentId: parsed.studentId, examId: parsed.examId };
+  }
+  return { tenant: '', studentId: '', examId: '' };
+}
+
+async function sqlMirrorDeltaBatch(items: DeltaBatchWrite[]): Promise<void> {
+  const byStore = new Map<string, DeltaBatchWrite[]>();
+  for (const item of items) {
+    if (!SQL_DELTA_TABLES[item.storeName]) continue;
+    if (!byStore.has(item.storeName)) byStore.set(item.storeName, []);
+    byStore.get(item.storeName)!.push(item);
+  }
+  for (const [storeName, storeItems] of byStore) {
+    const table = SQL_DELTA_TABLES[storeName];
+    for (let i = 0; i < storeItems.length; i += 200) {
+      const chunk = storeItems.slice(i, i + 200);
+      const params: any[] = [];
+      const valueRows = chunk.map((item, idx) => {
+        const offset = idx * 6;
+        const meta = sqlDeltaRowMeta(item.itemKey);
+        const shouldDelete = item.value === null || item.value === undefined;
+        params.push(item.itemKey, meta.tenant, meta.studentId, meta.examId,
+          shouldDelete ? null : JSON.stringify(item.value), shouldDelete);
+        return `($${offset + 1}::text, $${offset + 2}::text, $${offset + 3}::text, $${offset + 4}::text, $${offset + 5}::jsonb, $${offset + 6}::boolean)`;
+      });
+      await pool.query(
+        `WITH incoming(item_key, tenant, student_id, exam_id, data, should_delete) AS (VALUES ${valueRows.join(', ')}),
+         deleted AS (DELETE FROM ${table} target USING incoming source
+                     WHERE source.should_delete = TRUE AND target.item_key = source.item_key)
+         INSERT INTO ${table} (item_key, tenant, student_id, exam_id, data)
+         SELECT item_key, tenant, student_id, exam_id, data FROM incoming WHERE should_delete = FALSE
+         ON CONFLICT (item_key) DO UPDATE SET tenant = EXCLUDED.tenant, student_id = EXCLUDED.student_id,
+           exam_id = EXCLUDED.exam_id, data = EXCLUDED.data, updated_at = now()`,
+        params
+      );
+    }
+  }
+}
+
+// Antrean mirror delta: jalur siswa hanya enqueue (tanpa round-trip SQL
+// tambahan); flush berkala satu statement per store.
+function sqlTablesEnqueueDeltaMirror(items: DeltaBatchWrite[]): void {
+  if (!pool) return;
+  for (const item of items) {
+    if (SQL_DELTA_TABLES[item.storeName]) sqlMirrorQueue.push(item);
+  }
+  if (sqlMirrorQueue.length > 20000) {
+    for (const item of sqlMirrorQueue) sqlDirtyStores.add(item.storeName);
+    sqlMirrorQueue = [];
+    console.warn('[SqlTables] Antrean mirror delta meluap; store ditandai dirty untuk rekonsiliasi.');
+    return;
+  }
+  if (sqlMirrorQueue.length >= 300) {
+    void sqlTablesFlushDeltaMirror();
+  } else if (!sqlMirrorTimer) {
+    sqlMirrorTimer = setTimeout(() => { void sqlTablesFlushDeltaMirror(); }, 2000);
+    if (sqlMirrorTimer.unref) sqlMirrorTimer.unref();
+  }
+}
+
+async function sqlTablesFlushDeltaMirror(): Promise<void> {
+  if (sqlMirrorTimer) { clearTimeout(sqlMirrorTimer); sqlMirrorTimer = null; }
+  if (!pool || sqlMirrorQueue.length === 0) return;
+  const items = sqlMirrorQueue;
+  sqlMirrorQueue = [];
+  try {
+    await sqlTablesEnsureSchema();
+    await sqlMirrorDeltaBatch(items);
+  } catch (err: any) {
+    for (const item of items) sqlDirtyStores.add(item.storeName);
+    console.warn('[SqlTables] Flush mirror delta gagal (ditandai dirty):', err?.message || err);
+  }
+}
+
+async function sqlBackfillDeltaStore(storeName: string): Promise<{ table: number; source: number }> {
+  const table = SQL_DELTA_TABLES[storeName];
+  const prefix = `delta::${storeName}::`;
+  const keyRes = await pool.query(`SELECT key FROM app_store WHERE key LIKE $1`, [prefix + '%']);
+  const sourceKeys: string[] = keyRes.rows.map((r: any) => String(r.key));
+  const countRes = await pool.query(`SELECT COUNT(*)::int AS n FROM ${table}`);
+  const tableCount = Number(countRes.rows[0]?.n || 0);
+  if (tableCount === sourceKeys.length) return { table: tableCount, source: sourceKeys.length };
+  // Ambil nilai per chunk paralel terbatas, upsert per chunk, beri napas
+  // event loop antar chunk agar server tetap responsif.
+  const chunks: string[][] = [];
+  for (let i = 0; i < sourceKeys.length; i += 400) chunks.push(sourceKeys.slice(i, i + 400));
+  let nextChunk = 0;
+  const worker = async () => {
+    while (nextChunk < chunks.length) {
+      const chunk = chunks[nextChunk++];
+      const r = await pool.query(`SELECT key, value FROM app_store WHERE key = ANY($1)`, [chunk]);
+      const items: DeltaBatchWrite[] = r.rows.map((row: any) => ({
+        storeName,
+        itemKey: String(row.key).substring(prefix.length),
+        value: row.value,
+      }));
+      await sqlMirrorDeltaBatch(items);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  const sourceItemKeys = new Set(sourceKeys.map((k) => k.substring(prefix.length)));
+  const existing = await pool.query(`SELECT item_key FROM ${table}`);
+  const extras = existing.rows.map((r: any) => String(r.item_key)).filter((k: string) => !sourceItemKeys.has(k));
+  for (let i = 0; i < extras.length; i += 500) {
+    await pool.query(`DELETE FROM ${table} WHERE item_key = ANY($1)`, [extras.slice(i, i + 500)]);
+  }
+  const after = await pool.query(`SELECT COUNT(*)::int AS n FROM ${table}`);
+  return { table: Number(after.rows[0]?.n || 0), source: sourceKeys.length };
+}
+
+// Backfill + verifikasi paritas sesudah hidrasi. Berjalan di latar; server
+// sudah ready sebelum ini mulai, jadi tidak menambah waktu boot.
+function sqlTablesBackfillAndVerify(): void {
+  if (!pool || sqlTablesBackfillStarted) return;
+  sqlTablesBackfillStarted = true;
+  void (async () => {
+    const t0 = Date.now();
+    try {
+      await sqlTablesEnsureSchema();
+      for (const def of SQL_COLLECTION_DEFS) {
+        try {
+          const value = getMemoryKeyValue(def.store);
+          const result = await sqlSyncCollection(def, Array.isArray(value) ? value : [], true);
+          console.log(`[SqlTables] ${def.table}: ${result.total} baris (upsert ${result.upserted}, hapus ${result.deleted}).`);
+        } catch (err: any) {
+          sqlDirtyStores.add(def.store);
+          console.warn(`[SqlTables] Backfill ${def.store} gagal:`, err?.message || err);
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      for (const storeName of Object.keys(SQL_DELTA_TABLES)) {
+        try {
+          const result = await sqlBackfillDeltaStore(storeName);
+          const ok = result.table === result.source;
+          if (!ok) sqlDirtyStores.add(storeName);
+          console.log(`[SqlTables] ${SQL_DELTA_TABLES[storeName]}: tabel=${result.table} sumber=${result.source} ${ok ? 'paritas OK' : 'MISMATCH'}.`);
+        } catch (err: any) {
+          sqlDirtyStores.add(storeName);
+          console.warn(`[SqlTables] Backfill delta ${storeName} gagal:`, err?.message || err);
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      console.log(`[SqlTables] Backfill+paritas selesai dalam ${Date.now() - t0}ms; dirty=${Array.from(sqlDirtyStores).join(',') || 'tidak ada'}.`);
+    } catch (err: any) {
+      console.warn('[SqlTables] Backfill gagal:', err?.message || err);
+    }
+    // Rekonsiliasi berkala untuk store dirty (mirror gagal / antrean meluap).
+    const timer = setInterval(() => { void sqlTablesReconcileDirty(); }, 10 * 60 * 1000);
+    if (timer.unref) timer.unref();
+  })();
+}
+
+async function sqlTablesReconcileDirty(): Promise<void> {
+  if (!pool || sqlDirtyStores.size === 0) return;
+  for (const store of Array.from(sqlDirtyStores)) {
+    try {
+      const def = SQL_COLLECTION_DEFS.find((d) => d.store === store);
+      if (def) {
+        const value = getMemoryKeyValue(store);
+        await sqlSyncCollection(def, Array.isArray(value) ? value : [], true);
+      } else if (SQL_DELTA_TABLES[store]) {
+        const result = await sqlBackfillDeltaStore(store);
+        if (result.table !== result.source) continue;
+      } else {
+        continue;
+      }
+      sqlDirtyStores.delete(store);
+      console.log(`[SqlTables] Rekonsiliasi ${store} beres.`);
+    } catch (err: any) {
+      console.warn(`[SqlTables] Rekonsiliasi ${store} gagal:`, err?.message || err);
+    }
+  }
+}
+
 async function saveDeltaBatchDb(items: DeltaBatchWrite[]) {
   const deduped = new Map<string, DeltaBatchWrite>();
   for (const item of items || []) {
@@ -16557,6 +17024,9 @@ async function saveDeltaBatchDb(items: DeltaBatchWrite[]) {
       for (const item of deduped.values()) {
         updatePersistedDeltaSnapshot(item.storeName, item.itemKey, item.value);
       }
+      // SQL_TABLES_V1: cermin ke tabel berindeks via antrean (tanpa round-trip
+      // tambahan di jalur siswa).
+      sqlTablesEnqueueDeltaMirror(Array.from(deduped.values()));
     } catch (err) {
       if (isOnlineMode) throw err;
       console.error('Atomic delta batch write error:', err);
