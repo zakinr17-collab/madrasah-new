@@ -2055,7 +2055,7 @@ async function determineAndInitPool() {
     }
   }
 
-  const connectionTimeoutMillis = isOnlineMode ? 5000 : 10000;
+  const connectionTimeoutMillis = isOnlineMode ? 30000 : 10000; // LAZY_DETAIL_V1: acquire pool saat Cloud SQL dingin
   const candidateConfigs: Array<{ name: string; config: any }> = [];
   let connection: ReturnType<typeof resolveSqlConnection>;
   try {
@@ -5128,6 +5128,8 @@ async function hydrate() {
     let stagedRows: any[] | null = null;
     let excludedArchiveRows = 0;
     let bootBaseStripped: Record<string, any> = {};
+    const bootBaseDetailDeltaWrites: DeltaBatchWrite[] = []; // LAZY_DETAIL_V1
+    let isArchivedDeltaDbKey: (dbKey: string) => boolean = () => false;
     const hydT0 = Date.now();
     try {
       const keyRes = await pool.query("SELECT key FROM app_store");
@@ -5169,22 +5171,46 @@ async function hydrate() {
       const bootArchived = Object.values(bootIndex) as any[];
       // HYDRATION_SPEED_V1: matcher sekali bangun untuk filter delta boot.
       const bootMatcher = examArchiveBuildMatcher(bootArchived, bootSetFor);
-      const isArchivedDeltaDbKey = (dbKey: string): boolean => {
+      // LAZY_DETAIL_V1 (fase 2): SEMUA detail ujian berkunci v2 tidak lagi
+      // diangkut saat boot (15 ribu baris pada log 12 Des); tinggal di delta
+      // row dan dimuat per ujian saat dibuka. Kunci legacy tetap dimuat
+      // seperti sebelumnya. Frame livecam efemeral: tidak dimuat sama sekali.
+      isArchivedDeltaDbKey = (dbKey: string): boolean => {
+        if (dbKey.startsWith('delta::studentLivecamFrames::')) return true;
         for (const storeName of EXAM_ARCHIVE_DETAIL_STORES) {
           const prefix = `delta::${storeName}::`;
           if (!dbKey.startsWith(prefix)) continue;
-          return bootMatcher(dbKey.substring(prefix.length));
+          const itemKey = dbKey.substring(prefix.length);
+          const parsed = parseNamespacedExamStateKey(itemKey);
+          if (parsed) {
+            examDetailRegisterLazy(parsed.tenant, parsed.examId);
+            return true;
+          }
+          return bootMatcher(itemKey);
         }
         return false;
       };
       // HYDRATION_SPEED_V1: strip detail terarsip dari base row dan simpan
       // hasilnya untuk ditulis balik ke SQL sesudah hidrasi, agar boot
       // berikutnya tidak lagi mengambil+mengurai detail arsip dari base row.
+      const allKeySet = new Set(allKeys);
       for (const storeName of EXAM_ARCHIVE_DETAIL_STORES) {
         const st = baseData[storeName];
         if (!st || typeof st !== 'object') continue;
         let n = 0;
-        for (const k of Object.keys(st)) if (bootMatcher(k)) { delete st[k]; n++; }
+        for (const k of Object.keys(st)) {
+          const parsed = parseNamespacedExamStateKey(k);
+          if (parsed) {
+            // LAZY_DETAIL_V1: detail v2 di base row ikut dikeluarkan dari
+            // memori. Bila delta row-nya belum ada, record ditulis dulu ke
+            // delta row agar tidak ada data yang hilang saat base di-strip.
+            examDetailRegisterLazy(parsed.tenant, parsed.examId);
+            if (!allKeySet.has(`delta::${storeName}::${k}`)) {
+              bootBaseDetailDeltaWrites.push({ storeName, itemKey: k, value: st[k] });
+            }
+            delete st[k]; n++;
+          } else if (bootMatcher(k)) { delete st[k]; n++; }
+        }
         if (n > 0) bootBaseStripped[storeName] = st;
       }
       console.log(`[Hydration] staged keys=${allKeys.length} baseRows=${baseRows.length} baseStrippedStores=${Object.keys(bootBaseStripped).length} t=${Date.now() - hydT0}ms`);
@@ -5195,8 +5221,35 @@ async function hydrate() {
       stagedRows = [...baseRows, ...deltaRows];
       console.log(`[Hydration] staged delta wanted=${wantedDeltaKeys.length} excluded=${excludedArchiveRows} fetched=${deltaRows.length} t=${Date.now() - hydT0}ms`);
     } catch (stagedErr: any) {
-      console.warn('[Hydration] staged fetch failed, falling back to full fetch:', stagedErr?.message || stagedErr);
-      stagedRows = null;
+      // LAZY_DETAIL_V1: full fetch jauh lebih berat; coba staged sekali lagi
+      // (timeout acquire pool saat Cloud SQL dingin bersifat sementara).
+      console.warn('[Hydration] staged fetch gagal, mencoba sekali lagi:', stagedErr?.message || stagedErr);
+      try {
+        const keyRes2 = await pool.query("SELECT key FROM app_store");
+        const allKeys2: string[] = keyRes2.rows.map((r: any) => String(r.key));
+        const baseKeys2 = allKeys2.filter((k) => !k.startsWith('delta::'));
+        const wanted2 = allKeys2.filter((k) => k.startsWith('delta::') && !isArchivedDeltaDbKey(k));
+        const fetch2 = async (keys: string[]) => {
+          const chunks: string[][] = [];
+          for (let i = 0; i < keys.length; i += 400) chunks.push(keys.slice(i, i + 400));
+          const parts: any[][] = new Array(chunks.length);
+          let next = 0;
+          const worker = async () => {
+            while (next < chunks.length) {
+              const idx = next++;
+              const r = await pool.query("SELECT key, value FROM app_store WHERE key = ANY($1)", [chunks[idx]]);
+              parts[idx] = r.rows;
+            }
+          };
+          await Promise.all([worker(), worker(), worker(), worker()]);
+          return parts.flat();
+        };
+        stagedRows = [...await fetch2(baseKeys2), ...await fetch2(wanted2)];
+        console.log(`[Hydration] staged retry berhasil: ${stagedRows.length} baris t=${Date.now() - hydT0}ms`);
+      } catch (retryErr: any) {
+        console.warn('[Hydration] staged retry gagal, falling back to full fetch:', retryErr?.message || retryErr);
+        stagedRows = null;
+      }
     }
     const res = stagedRows ? { rows: stagedRows } : await pool.query("SELECT key, value FROM app_store");
     const dbData = parseDbRows(res.rows);
@@ -5254,6 +5307,7 @@ async function hydrate() {
     const stripT0 = Date.now();
     const strippedArchiveRecords = examArchiveStripArchivedFromDbData(dbData);
     console.log(`[Hydration] strip archived records=${strippedArchiveRecords} t=${Date.now() - stripT0}ms`);
+    console.log(`[Hydration] LAZY_DETAIL_V1: ${Object.keys(examDetailLazyIndex).length} ujian detailnya tinggal di SQL (dimuat per ujian saat dibuka).`);
     if (excludedArchiveRows > 0 || strippedArchiveRecords > 0) {
       console.log(`[ExamArchive] Boot kept ${Object.keys(examArchiveIndex).length} archived exam(s) in SQL (${excludedArchiveRows} delta row(s) skipped, ${strippedArchiveRecords} base record(s) stripped).`);
     }
@@ -5269,6 +5323,10 @@ async function hydrate() {
           `, [storeName, JSON.stringify(value)]);
         }
         console.log(`[ExamArchive] Persisted stripped base row(s): ${Object.keys(bootBaseStripped).join(', ')}`);
+        if (bootBaseDetailDeltaWrites.length > 0) {
+          await saveDeltaBatchDb(bootBaseDetailDeltaWrites);
+          console.log(`[Hydration] LAZY_DETAIL_V1: ${bootBaseDetailDeltaWrites.length} record detail base ditulis ke delta row sebelum strip.`);
+        }
       } catch (persistErr: any) {
         console.warn('[ExamArchive] Gagal menyimpan base row ter-strip:', persistErr?.message || persistErr);
       }
@@ -17276,6 +17334,7 @@ function examArchiveEligible(exam: any, nowMs: number): boolean {
   const tenant = canonicalRealtimeTenant(exam.madrasahId || exam.madrasahSlug || 'default');
   const examId = String(exam.id);
   if (examArchiveIndex[examArchiveIdxKey(tenant, examId)]) return false;
+  if (examDetailLazyIndex[examArchiveIdxKey(tenant, examId)]) return false; // LAZY_DETAIL_V1
   const set = examArchiveTenantStudentSet(tenant);
   return !Object.keys(activeExamSessions || {}).some((k) => examArchiveKeyBelongs(k, tenant, examId, set));
 }
@@ -17313,13 +17372,26 @@ async function archiveExamDetail(exam: any): Promise<number> {
 }
 
 const examArchiveLoadInFlight = new Map<string, Promise<boolean>>();
+// LAZY_DETAIL_V1 (fase 2): ujian yang detailnya sengaja tidak dimuat saat
+// boot dan tinggal di delta row SQL; dimuat per ujian saat pertama dibuka
+// lewat ensureExamDetailLoaded. Indeks ini hanya di memori: boot berikutnya
+// membangunnya lagi dari daftar kunci app_store.
+const examDetailLazyIndex: Record<string, { tenant: string; examId: string }> = {};
+function examDetailRegisterLazy(tenant: string, examId: string) {
+  const t = canonicalRealtimeTenant(tenant);
+  examDetailLazyIndex[examArchiveIdxKey(t, examId)] = { tenant: t, examId: String(examId) };
+}
 
 async function ensureExamDetailLoaded(examIdInput: any, tenantInput?: any): Promise<boolean> {
   const examId = String(examIdInput || '');
   if (!examId || !pool || isDbQuotaExceeded) return false;
-  const entries = Object.entries(examArchiveIndex || {}).filter(([, entry]: any) =>
+  const matchEntry = ([, entry]: any) =>
     entry && String(entry.examId) === examId &&
-    (tenantInput === undefined || canonicalRealtimeTenant(entry.tenant) === canonicalRealtimeTenant(tenantInput)));
+    (tenantInput === undefined || canonicalRealtimeTenant(entry.tenant) === canonicalRealtimeTenant(tenantInput));
+  const archiveEntries = Object.entries(examArchiveIndex || {}).filter(matchEntry);
+  const lazyEntries = Object.entries(examDetailLazyIndex).filter(matchEntry)
+    .filter(([k]) => !archiveEntries.some(([ak]) => ak === k));
+  const entries = [...archiveEntries, ...lazyEntries];
   if (entries.length === 0) return false;
   const flightKey = entries.map(([k]) => k).sort().join('|');
   const existing = examArchiveLoadInFlight.get(flightKey);
@@ -17351,10 +17423,11 @@ async function ensureExamDetailLoaded(examIdInput: any, tenantInput?: any): Prom
         }
       }
       delete examArchiveIndex[idxKey];
+      delete examDetailLazyIndex[idxKey];
       loadedAny = true;
       console.log(`[ExamArchive] Loaded archived detail for exam ${examId} (${loaded} record(s)).`);
     }
-    if (loadedAny) await saveData('examArchiveIndex', examArchiveIndex);
+    if (loadedAny && archiveEntries.length > 0) await saveData('examArchiveIndex', examArchiveIndex);
     return loadedAny;
   })();
   examArchiveLoadInFlight.set(flightKey, task);
@@ -17366,7 +17439,7 @@ async function ensureExamDetailLoaded(examIdInput: any, tenantInput?: any): Prom
 }
 
 async function ensureAllExamDetailsLoaded(): Promise<void> {
-  const entries = Object.values(examArchiveIndex || {}) as any[];
+  const entries = [...Object.values(examArchiveIndex || {}), ...Object.values(examDetailLazyIndex)] as any[];
   for (const entry of entries) {
     await ensureExamDetailLoaded(entry?.examId, entry?.tenant);
   }
