@@ -951,6 +951,9 @@ function renderSettingModule(container) {
                             </div>
                         </div>
                     </div>
+                    <div class="flex gap-2 mt-4">
+                        <button type="button" onclick="saveLogoSettings()" class="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-semibold cursor-pointer transition"><i class="fa-solid fa-floppy-disk mr-1"></i>Simpan Logo</button>
+                    </div>
                 </div>
 
             </div>
@@ -2146,6 +2149,26 @@ function updateSettingsLogoPreview() {
         previewContainer.innerHTML = `<i class="fa-solid ${logo}"></i>`;
         typeLabel.innerText = 'Tipe: Ikon';
     }
+}
+
+// LOGO_SAVE_BUTTON_V1: kartu Identitas & Lokasi berada di luar form
+// saveSettings, jadi perubahan logo sebelumnya tidak punya tombol simpan
+// dan hanya tersimpan bila form section lain kebetulan disubmit.
+function saveLogoSettings() {
+    if (appState.tempLogo) {
+        appState.settings.schoolLogo = appState.tempLogo;
+    }
+    const shapeSelect = document.getElementById('settings-logo-shape');
+    const bgInput = document.getElementById('settings-logo-bg');
+    const colorInput = document.getElementById('settings-logo-color');
+    if (shapeSelect) appState.settings.schoolLogoShape = shapeSelect.value;
+    if (bgInput) appState.settings.schoolLogoBg = bgInput.value;
+    if (colorInput) appState.settings.schoolLogoColor = colorInput.value;
+    saveState('settings');
+    if (window.updateSchoolLogoUI) {
+        window.updateSchoolLogoUI();
+    }
+    showToast('Logo madrasah berhasil disimpan!', 'success');
 }
 
 function saveSettings(e) {
@@ -6205,6 +6228,7 @@ window.handleLogoURLInput = handleLogoURLInput;
 window.handleLogoFileUpload = handleLogoFileUpload;
 window.clearCustomLogo = clearCustomLogo;
 window.updateSettingsLogoPreview = updateSettingsLogoPreview;
+window.saveLogoSettings = saveLogoSettings;
 
 // Account Settings helper functions
 window.searchUserAccounts = searchUserAccounts;
