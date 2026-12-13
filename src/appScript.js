@@ -1562,7 +1562,7 @@ function applyLoginCustomization() {
 
     const renderLogoContent = (container) => {
         if (!container) return;
-        if (currentSchoolLogo.startsWith('data:image/') || currentSchoolLogo.startsWith('http://') || currentSchoolLogo.startsWith('https://')) {
+        if (currentSchoolLogo.startsWith('data:image/') || currentSchoolLogo.startsWith('http://') || currentSchoolLogo.startsWith('https://') || currentSchoolLogo.startsWith('/')) { // LOGIN_LOGO_LOCAL_PATH_V1: schoolLogo path lokal /api/photos/legacy_...
             container.innerHTML = `<img src="${escapeHtmlAttr(currentSchoolLogo)}" class="w-full h-full object-cover" referrerPolicy="no-referrer" alt="Logo">`;
         } else {
             container.innerHTML = `<i class="fa-solid ${escapeHtmlAttr(currentSchoolLogo)}"></i>`;
@@ -3720,7 +3720,7 @@ function renderMainDashboard(container) {
             const data = await res.json();
             const bannerEl = document.getElementById('db-warning-banner');
             if (bannerEl) {
-                if (data && data.connected === false) {
+                if (data && data.connected === false && data.mode !== 'offline') { // OFFLINE_BANNER_V1: mode offline adalah keadaan normal instalasi lokal, bukan error
                     const sqlConnected = data.sql && data.sql.connected;
                     const firebaseConnected = data.firebase && data.firebase.connected;
                     
