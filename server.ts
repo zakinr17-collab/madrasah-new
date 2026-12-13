@@ -6355,36 +6355,49 @@ function filterStudentLinkedListForRequest(source: any, req: any): any[] {
 }
 
 
-function sanitizeSettingsForClient(settings: any) {
-  if (!settings || typeof settings !== 'object') return settings || null;
-  const safe: any = { ...settings };
-  delete safe.aiUserKeys;
-  delete safe.googleDriveUserConnections;
-  const explicitSensitive = new Set([
-    'adminPass', 'password', 'jwtSecret', 'apiKey', 'geminiApiKey',
-    'cloudinaryApiSecret', 'livekitApiSecret', 'databaseUrl', 'DATABASE_URL',
-    'sqlPassword', 'localStoreSecret', 'tokenLockSecret', 'licensePrivateKey',
-    'madrasahRegistrationInviteHash'
-  ]);
-  for (const key of Object.keys(safe)) {
-    const lower = String(key).toLowerCase();
-    if (explicitSensitive.has(key) || lower.includes('password') || lower.includes('passphrase') ||
-        lower.includes('privatekey') || lower.includes('private_key') || lower.endsWith('secret') ||
-        lower.includes('connectionstring')) delete safe[key];
+// SETTINGS_PUBLIC_SANITIZE_V1: sanitasi REKURSIF. Settings produksi ternyata
+// bersarang (settings.settings.settings...) dan sanitasi dangkal sebelumnya
+// membocorkan adminPass di tingkat dalam ke GET /api/settings tanpa login.
+const settingsSensitiveKeys = new Set([
+  'adminPass', 'password', 'jwtSecret', 'apiKey', 'geminiApiKey',
+  'cloudinaryApiSecret', 'livekitApiSecret', 'databaseUrl', 'DATABASE_URL',
+  'sqlPassword', 'localStoreSecret', 'tokenLockSecret', 'licensePrivateKey',
+  'madrasahRegistrationInviteHash', 'aiUserKeys', 'googleDriveUserConnections',
+  'aiProviderConfig', 'aiProviderProfiles', 'customApiKeyEnc'
+]);
+const settingsPublicExtraKeys = new Set([
+  'adminUser', 'turnUrl', 'turnUsername', 'turnCredential',
+  'livekitUrl', 'livekitApiKey', 'cloudinaryApiKey', 'cloudinaryCloudName',
+  'paymentAccounts'
+]);
+function isSensitiveSettingsKey(key: string, publicMode: boolean): boolean {
+  if (settingsSensitiveKeys.has(key)) return true;
+  if (publicMode && settingsPublicExtraKeys.has(key)) return true;
+  const lower = String(key).toLowerCase();
+  return lower.includes('password') || lower.includes('passphrase') ||
+    lower.includes('privatekey') || lower.includes('private_key') ||
+    lower.endsWith('secret') || lower.includes('connectionstring') ||
+    lower.includes('apikey') || lower.includes('api_key') ||
+    lower.includes('credential');
+}
+function sanitizeSettingsDeep(value: any, publicMode: boolean, depth = 0): any {
+  if (depth > 12 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => sanitizeSettingsDeep(item, publicMode, depth + 1));
+  const safe: any = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (isSensitiveSettingsKey(key, publicMode)) continue;
+    safe[key] = sanitizeSettingsDeep(item, publicMode, depth + 1);
   }
   return safe;
 }
+function sanitizeSettingsForClient(settings: any) {
+  if (!settings || typeof settings !== 'object') return settings || null;
+  return sanitizeSettingsDeep(settings, false);
+}
 
 function sanitizeSettingsForPublic(settings: any) {
-  const safe: any = sanitizeSettingsForClient(settings) || {};
-  for (const key of [
-    'adminUser',
-    'turnUrl', 'turnUsername', 'turnCredential',
-    'livekitUrl', 'livekitApiKey',
-    'cloudinaryApiKey', 'cloudinaryCloudName',
-    'madrasahRegistrationInviteHash'
-  ]) delete safe[key];
-  return safe;
+  if (!settings || typeof settings !== 'object') return {};
+  return sanitizeSettingsDeep(settings, true);
 }
 
 // LIVEKIT_RUNTIME_CAPABILITY_V4: expose only a boolean capability to the browser.
