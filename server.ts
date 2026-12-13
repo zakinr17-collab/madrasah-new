@@ -488,6 +488,30 @@ function applyAiProviderRuntime() {
   }
 }
 
+// AI_RUNTIME_RESTORE_V1: __aiProviderRuntime hanya ada di RAM dan sebelumnya
+// hanya diisi saat king menekan Aktifkan/Simpan AI. Sesudah server restart
+// (atau instance bangun dari idle saat halaman di-refresh) runtime kosong,
+// AI aktif yang tersimpan tidak bisa dipakai sampai ganti AI dulu.
+// ensure ini memulihkannya dari aiProviderConfig tersimpan, sekali per
+// perubahan konfigurasi (tanda tangan), tanpa menyentuh jalur siswa.
+let __aiRuntimeSignature = '';
+function ensureAiProviderRuntime() {
+  try {
+    const cfg: any = getAiProviderConfig();
+    if (!cfg) return;
+    const signature = [cfg.customBaseUrl || '', cfg.customApiKeyEnc || '', cfg.customModel || '',
+      cfg.order || '', cfg.fallbackEnabled ? '1' : '0',
+      String((appSettings as any)?.activeAiProfileId || ''),
+      Array.isArray(cfg.fallbackOrder) ? cfg.fallbackOrder.join(',') : ''].join('|');
+    const rt = (globalThis as any).__aiProviderRuntime;
+    if (signature === __aiRuntimeSignature && rt && (rt.customApiKey || !cfg.customApiKeyEnc)) return;
+    __aiRuntimeSignature = signature;
+    applyAiProviderRuntime();
+  } catch (e: any) {
+    console.warn('[AiRuntime] Gagal memulihkan runtime AI aktif:', e?.message || e);
+  }
+}
+
 function customAiAvailable(): boolean {
   return Boolean(process.env.CUSTOM_AI_API_KEY);
 }
@@ -4067,6 +4091,9 @@ setAssistantDataStore({ get students(){ return students; }, get teachers(){ retu
   }
   throw new Error('Aksi tidak dikenal: ' + action);
 };
+// AI_RUNTIME_RESTORE_V1: pulihkan runtime AI aktif dari settings tersimpan
+// sebelum request API apa pun memakai AI (cek tanda tangan, nyaris tanpa biaya).
+app.use('/api', (req: any, res: any, next: any) => { ensureAiProviderRuntime(); next(); });
 registerAiAssistantEndpoints(app, { requireAuth, requireRole, getAuthUser, callAI });
 
 // Middleware AI per-guru: jalankan handler dalam ALS context berisi kredensial guru (jika diizinkan).
