@@ -10335,6 +10335,37 @@ app.post("/api/madrasahs/:id/update", requireAuth, requireRole(['bos', 'superadm
   });
 });
 
+// ADMIN_CHANGE_PASSWORD_V1: admin madrasah mengganti passwordnya sendiri
+// dari akun admin (verifikasi password lama), tanpa perlu reset oleh BOSS.
+app.post("/api/admin/change-password", requireAuth, requireRole(['admin', 'administrator']), async (req: any, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  if (newPassword.length < 8) return res.status(400).json({ success: false, message: 'Password baru minimal 8 karakter.' });
+  if (newPassword.length > 128) return res.status(400).json({ success: false, message: 'Password baru maksimal 128 karakter.' });
+  if (newPassword === currentPassword) return res.status(400).json({ success: false, message: 'Password baru harus berbeda dari password lama.' });
+  const tenantId = String(getRequestMadrasahId(req) || '').trim();
+  const targetIndex = (madrasahs || []).findIndex((m: any) =>
+    String(m.id) === tenantId || String(m.slug || '').toLowerCase() === tenantId.toLowerCase());
+  const targetM = targetIndex >= 0 ? madrasahs[targetIndex] : null;
+  const storedCredential = String(targetM?.adminPass || appSettings?.adminPass || '');
+  if (!storedCredential || !verifyPassword(currentPassword, storedCredential)) {
+    return res.status(401).json({ success: false, message: 'Password lama salah.' });
+  }
+  const hashed = hashPassword(newPassword);
+  if (targetM) {
+    const nextMadrasahs = madrasahs.map((item: any) => ({ ...item }));
+    nextMadrasahs[targetIndex].adminPass = hashed;
+    nextMadrasahs[targetIndex].adminPassCipher = encryptStudentAdminPassword(newPassword);
+    await saveData('madrasahs', nextMadrasahs, true);
+  }
+  // Instalasi tunggal/offline: kredensial admin juga hidup di settings.
+  if (!targetM || String(targetM.id) === 'default' || tenantId === 'default') {
+    appSettings = { ...appSettings, adminPass: hashed } as any;
+    await saveData('settings', appSettings);
+  }
+  return res.json({ success: true, message: 'Password admin berhasil diganti. Silakan login ulang dengan password baru.' });
+});
+
 app.delete("/api/madrasahs/:id", requireAuth, requireRole(['bos', 'superadmin']), async (req, res) => {
   const { id } = req.params;
   const index = madrasahs.findIndex(m => String(m.id) === String(id) || String(m.slug) === String(id));

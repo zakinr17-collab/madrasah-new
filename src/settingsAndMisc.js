@@ -956,6 +956,19 @@ function renderSettingModule(container) {
                     </div>
                 </div>
 
+                <div class="border-t border-slate-100 pt-6">
+                    <h2 class="text-base font-bold text-slate-800 mb-1">Ganti Password Admin</h2>
+                    <p class="text-xs text-slate-400 mb-4">Ganti password akun admin ini dengan memasukkan password lama. Sesudah berhasil, silakan login ulang dengan password baru.</p>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div><label class="block text-xs font-bold uppercase text-slate-500 mb-1">Password Lama</label><input type="password" id="admin-current-password" autocomplete="current-password" class="w-full px-4 py-2.5 bg-slate-50 border rounded-2xl text-xs"></div>
+                        <div><label class="block text-xs font-bold uppercase text-slate-500 mb-1">Password Baru</label><input type="password" id="admin-new-password" autocomplete="new-password" class="w-full px-4 py-2.5 bg-slate-50 border rounded-2xl text-xs" placeholder="Minimal 8 karakter"></div>
+                        <div><label class="block text-xs font-bold uppercase text-slate-500 mb-1">Ulangi Password Baru</label><input type="password" id="admin-new-password-confirm" autocomplete="new-password" class="w-full px-4 py-2.5 bg-slate-50 border rounded-2xl text-xs"></div>
+                    </div>
+                    <div class="flex gap-2 mt-4">
+                        <button type="button" onclick="changeAdminPassword(this)" class="px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-2xl text-xs font-semibold cursor-pointer transition"><i class="fa-solid fa-key mr-1"></i>Ganti Password</button>
+                    </div>
+                </div>
+
             </div>
 
             <!-- ===== SECTION KARTU: TAMPILAN & DASHBOARD ===== -->
@@ -2170,6 +2183,36 @@ function saveLogoSettings() {
     }
     showToast('Logo madrasah berhasil disimpan!', 'success');
 }
+
+// ADMIN_CHANGE_PASSWORD_V1
+async function changeAdminPassword(btn) {
+    const currentPassword = document.getElementById('admin-current-password')?.value || '';
+    const newPassword = document.getElementById('admin-new-password')?.value || '';
+    const confirmPassword = document.getElementById('admin-new-password-confirm')?.value || '';
+    if (!currentPassword) { showToast('Masukkan password lama.', 'error'); return; }
+    if (newPassword.length < 8) { showToast('Password baru minimal 8 karakter.', 'error'); return; }
+    if (newPassword !== confirmPassword) { showToast('Ulangi password baru tidak sama.', 'error'); return; }
+    if (btn) btn.disabled = true;
+    try {
+        const res = await fetch('/api/admin/change-password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (appState.token || '') },
+            body: JSON.stringify({ currentPassword, newPassword })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) { showToast(data.message || 'Gagal mengganti password.', 'error'); return; }
+        showToast(data.message || 'Password admin berhasil diganti.', 'success');
+        ['admin-current-password', 'admin-new-password', 'admin-new-password-confirm'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.value = '';
+        });
+    } catch (e) {
+        showToast('Gagal terhubung ke server.', 'error');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+window.changeAdminPassword = changeAdminPassword;
 
 function saveSettings(e) {
     e.preventDefault();
