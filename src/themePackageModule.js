@@ -116,6 +116,10 @@ body.mbtheme-active[data-mb-style='timbul'] #sidebar-menu button:hover,body.mbth
 body.mbtheme-active[data-mb-style='timbul'] #sidebar-menu button i,body.mbtheme-active[data-mb-style='tilt'] #sidebar-menu button i,body.mbtheme-active[data-mb-style='kaca'] #sidebar-menu button i{color:var(--mb-accent)!important;text-shadow:0 3px 8px rgba(0,0,0,.5)}
 body.mbtheme-active[data-mb-style='timbul'] #sidebar-menu button.bg-emerald-600,body.mbtheme-active[data-mb-style='tilt'] #sidebar-menu button.bg-emerald-600,body.mbtheme-active[data-mb-style='kaca'] #sidebar-menu button.bg-emerald-600,body.mbtheme-active[data-mb-style='timbul'] #sidebar-menu button.mbv2-active,body.mbtheme-active[data-mb-style='tilt'] #sidebar-menu button.mbv2-active,body.mbtheme-active[data-mb-style='kaca'] #sidebar-menu button.mbv2-active{background:linear-gradient(180deg,color-mix(in srgb,var(--mb-primary) 80%,white),var(--mb-primary))!important;color:#fff!important;box-shadow:0 14px 24px -11px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.5),inset 0 -3px 0 rgba(0,0,0,.2)!important}
 body.mbtheme-active[data-mb-style='kaca'] #sidebar-menu button{background:color-mix(in srgb,var(--mb-sidebar-text) 6%,transparent)!important;border:1px solid color-mix(in srgb,var(--mb-sidebar-text) 10%,transparent)}
+/* THEME_3D_SIDEBAR_A1: chip ikon timbul + label grup */
+body.mbtheme-active[data-mb-style='timbul'] #sidebar-menu button i,body.mbtheme-active[data-mb-style='tilt'] #sidebar-menu button i,body.mbtheme-active[data-mb-style='kaca'] #sidebar-menu button i{width:33px!important;min-width:33px;height:33px;display:inline-flex!important;align-items:center;justify-content:center;border-radius:11px;background:linear-gradient(145deg,color-mix(in srgb,var(--mb-accent) 38%,transparent),color-mix(in srgb,var(--mb-primary) 30%,transparent));border:1px solid color-mix(in srgb,var(--mb-accent) 48%,transparent);box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 7px 13px -7px rgba(0,0,0,.6);font-size:14px}
+body.mbtheme-active .mb-group-label{font-size:10px;font-weight:800;letter-spacing:.16em;color:var(--mb-accent);padding:15px 12px 6px;display:flex;align-items:center;gap:9px;text-transform:uppercase}
+body.mbtheme-active .mb-group-label:after{content:'';flex:1;height:1px;background:linear-gradient(90deg,color-mix(in srgb,var(--mb-accent) 55%,transparent),transparent)}
 @media(prefers-reduced-motion:reduce){body.mbtheme-active #login-container,body.mbtheme-active #login-card-wrapper,body.mbtheme-active #login-logo-box,body.mbtheme-active #login-left-logo-box{animation:none!important}}
 `;
         document.head.appendChild(style);
@@ -123,6 +127,7 @@ body.mbtheme-active[data-mb-style='kaca'] #sidebar-menu button{background:color-
 }
 function clearThemePackageVisual() {
     document.body.classList.remove('mbtheme-active','mbtheme-has-logo');
+    document.querySelectorAll('.mb-group-label').forEach(e => e.remove());
     document.body.removeAttribute('data-mb-style');
     document.body.removeAttribute('data-mb-icons');
     ['--mb-primary','--mb-accent','--mb-bg','--mb-surface','--mb-muted','--mb-text','--mb-sidebar','--mb-sidebar-text','--mb-radius','--mb-font','--mb-login-image','--mb-sidebar-image','--mb-logo-image'].forEach(k=>document.documentElement.style.removeProperty(k));
@@ -143,8 +148,47 @@ function applyThemePackage(pkg) {
     root.setProperty('--mb-sidebar-image', sidebarBg ? `url("${sidebarBg.replace(/"/g,'')}")` : 'none');
     root.setProperty('--mb-logo-image', logo ? `url("${logo.replace(/"/g,'')}")` : 'none');
     document.body.classList.add('mbtheme-active');
+    if (['timbul','tilt','kaca'].includes(t.style)) { mbWatchSidebarGroups(); requestAnimationFrame(mbDecorateSidebarGroups); }
     document.body.classList.toggle('mbtheme-has-logo', Boolean(logo));
     document.body.dataset.mbStyle = t.style; document.body.dataset.mbIcons = t.iconStyle;
+}
+/* THEME_3D_SIDEBAR_A1: label grup sidebar untuk gaya 3D */
+const MB_MENU_GROUPS = {
+    dashboard:'Utama', boss_dashboard:'Utama', absen_guru_self:'Utama', jadwal:'Utama', absen:'Utama', kalender:'Utama',
+    kelas:'Data', guru:'Data', siswa:'Data', boss_madrasahs:'Data',
+    asesmen:'Penilaian', bank_soal:'Penilaian', nilai:'Penilaian', asesmen_siswa:'Penilaian', boss_tokens:'Penilaian',
+    modul_ajar:'Pembelajaran', learning_teacher:'Pembelajaran', learning_student:'Pembelajaran', jurnal:'Pembelajaran',
+    absen_kelas:'Kelas Saya', absen_ketua:'Kelas Saya', absen_siswa:'Kelas Saya',
+    profil_guru:'Akun', profil_siswa:'Akun', profil_ketua:'Akun', setting:'Sistem'
+};
+let mbGroupObserver = null;
+function mbDecorateSidebarGroups() {
+    const menu = document.getElementById('sidebar-menu');
+    if (!menu) return;
+    menu.querySelectorAll('.mb-group-label').forEach(e => e.remove());
+    if (!document.body.classList.contains('mbtheme-active')) return;
+    let last = '';
+    for (const btn of Array.from(menu.querySelectorAll(':scope > button'))) {
+        const m = String(btn.getAttribute('onclick') || '').match(/navigateTo\('([^']+)'\)/);
+        const group = m ? (MB_MENU_GROUPS[m[1]] || '') : '';
+        if (group && group !== last) {
+            const label = document.createElement('div');
+            label.className = 'mb-group-label';
+            label.textContent = group;
+            btn.before(label);
+            last = group;
+        }
+    }
+}
+function mbWatchSidebarGroups() {
+    const menu = document.getElementById('sidebar-menu');
+    if (!menu || mbGroupObserver) return;
+    mbGroupObserver = new MutationObserver(ms => {
+        if (ms.some(m => Array.from(m.addedNodes || []).some(n => n?.nodeType === 1 && (n.tagName === 'BUTTON' || n.querySelector?.('button'))))) {
+            requestAnimationFrame(mbDecorateSidebarGroups);
+        }
+    });
+    mbGroupObserver.observe(menu, {childList:true, subtree:true});
 }
 window.applyThemePackage = applyThemePackage;
 window.clearThemePackageVisual = clearThemePackageVisual;
