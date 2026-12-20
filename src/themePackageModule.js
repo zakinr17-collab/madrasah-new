@@ -43,7 +43,7 @@ function normalizeManifest(raw) {
             sidebar: validHex(tokens.sidebar, '#0f172a'),
             sidebarText: validHex(tokens.sidebarText, '#f8fafc'),
             radius: enumValue(tokens.radius, ['sharp','small','medium','large'], 'large'),
-            style: enumValue(tokens.style, ['flat','soft','border'], 'soft'),
+            style: enumValue(tokens.style, ['flat','soft','border','timbul','tilt','kaca'], 'soft'),
             font: enumValue(tokens.font, ['jakarta','system','serif','mono'], 'jakarta'),
             iconStyle: enumValue(tokens.iconStyle, ['solid','minimal'], 'solid')
         },
@@ -88,6 +88,25 @@ body.mbtheme-active #login-container{background-color:var(--mb-bg)!important;bac
 body.mbtheme-active #login-left-panel,body.mbtheme-active #login-right-panel{background-color:color-mix(in srgb,var(--mb-surface) 94%,transparent)!important}
 body.mbtheme-active.mbtheme-has-logo #login-logo-box,body.mbtheme-active.mbtheme-has-logo #login-left-logo-box{background-image:var(--mb-logo-image)!important;background-size:cover!important;background-position:center!important}
 body.mbtheme-active.mbtheme-has-logo #login-logo-box>*,body.mbtheme-active.mbtheme-has-logo #login-left-logo-box>*{opacity:0!important}
+
+/* THEME_3D_V1: gaya timbul/tilt/kaca + animasi login, dipilih dari paket tema */
+@keyframes mbFloat{0%,100%{transform:translateY(0)}50%{transform:translateY(-8px)}}
+@keyframes mbRise{from{opacity:0;transform:translateY(22px) scale(.985)}to{opacity:1;transform:none}}
+@keyframes mbGlow{0%,100%{box-shadow:0 18px 44px -12px color-mix(in srgb,var(--mb-primary) 55%,transparent)}50%{box-shadow:0 24px 58px -10px color-mix(in srgb,var(--mb-accent) 60%,transparent)}}
+@keyframes mbSheen{from{background-position:0% 50%}to{background-position:200% 50%}}
+body.mbtheme-active[data-mb-style='timbul'] #view-container .bg-white,body.mbtheme-active[data-mb-style='tilt'] #view-container .bg-white{box-shadow:0 20px 34px -14px color-mix(in srgb,var(--mb-primary) 34%,transparent),0 5px 10px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.9)!important;border:1px solid color-mix(in srgb,var(--mb-primary) 14%,transparent)!important}
+body.mbtheme-active[data-mb-style='timbul'] button.bg-emerald-600,body.mbtheme-active[data-mb-style='tilt'] button.bg-emerald-600,body.mbtheme-active[data-mb-style='kaca'] button.bg-emerald-600{background:linear-gradient(180deg,color-mix(in srgb,var(--mb-primary) 82%,white),var(--mb-primary))!important;box-shadow:0 12px 22px -9px color-mix(in srgb,var(--mb-primary) 75%,transparent),inset 0 1px 0 rgba(255,255,255,.55),inset 0 -3px 0 rgba(0,0,0,.18)!important;transition:transform .12s ease,box-shadow .12s ease}
+body.mbtheme-active[data-mb-style='timbul'] button.bg-emerald-600:active,body.mbtheme-active[data-mb-style='tilt'] button.bg-emerald-600:active,body.mbtheme-active[data-mb-style='kaca'] button.bg-emerald-600:active{transform:translateY(2px);box-shadow:0 5px 12px -7px color-mix(in srgb,var(--mb-primary) 75%,transparent),inset 0 1px 0 rgba(255,255,255,.4)!important}
+body.mbtheme-active[data-mb-style='tilt'] #settings-hub-grid{perspective:1000px}
+body.mbtheme-active[data-mb-style='tilt'] #settings-hub-grid>button{transform:rotateX(6deg) rotateY(-5deg);transform-style:preserve-3d;transition:transform .25s ease,box-shadow .25s ease;box-shadow:20px 28px 36px -16px color-mix(in srgb,var(--mb-primary) 42%,transparent)!important}
+body.mbtheme-active[data-mb-style='tilt'] #settings-hub-grid>button:nth-child(even){transform:rotateX(6deg) rotateY(5deg)}
+body.mbtheme-active[data-mb-style='tilt'] #settings-hub-grid>button:hover,body.mbtheme-active[data-mb-style='tilt'] #settings-hub-grid>button:active{transform:rotateX(0) rotateY(0) translateY(-4px)}
+body.mbtheme-active[data-mb-style='kaca']{background:linear-gradient(160deg,var(--mb-sidebar),color-mix(in srgb,var(--mb-primary) 55%,var(--mb-sidebar)) 60%,var(--mb-primary))!important;background-attachment:fixed!important}
+body.mbtheme-active[data-mb-style='kaca'] #view-container .bg-white{background:color-mix(in srgb,var(--mb-surface) 88%,transparent)!important;backdrop-filter:blur(10px);border:1px solid color-mix(in srgb,var(--mb-accent) 34%,transparent)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 22px 38px -16px rgba(0,0,0,.45)!important}
+body.mbtheme-active[data-mb-style='timbul'] #login-container,body.mbtheme-active[data-mb-style='tilt'] #login-container,body.mbtheme-active[data-mb-style='kaca'] #login-container{background:linear-gradient(135deg,var(--mb-sidebar),var(--mb-primary),var(--mb-accent),var(--mb-primary));background-size:220% 220%;animation:mbSheen 14s ease-in-out infinite alternate}
+body.mbtheme-active[data-mb-style='timbul'] #login-right-panel,body.mbtheme-active[data-mb-style='tilt'] #login-right-panel,body.mbtheme-active[data-mb-style='kaca'] #login-right-panel{animation:mbRise .7s cubic-bezier(.2,.9,.25,1.2) both,mbGlow 4.5s ease-in-out 1s infinite;border:1px solid color-mix(in srgb,var(--mb-accent) 30%,transparent)!important}
+body.mbtheme-active[data-mb-style='timbul'] #login-logo-box,body.mbtheme-active[data-mb-style='tilt'] #login-logo-box,body.mbtheme-active[data-mb-style='kaca'] #login-logo-box,body.mbtheme-active[data-mb-style='timbul'] #login-left-logo-box,body.mbtheme-active[data-mb-style='tilt'] #login-left-logo-box,body.mbtheme-active[data-mb-style='kaca'] #login-left-logo-box{animation:mbFloat 3.6s ease-in-out infinite;box-shadow:0 18px 30px -12px rgba(0,0,0,.5)!important}
+@media(prefers-reduced-motion:reduce){body.mbtheme-active #login-container,body.mbtheme-active #login-right-panel,body.mbtheme-active #login-logo-box,body.mbtheme-active #login-left-logo-box{animation:none!important}}
 `;
         document.head.appendChild(style);
     }
@@ -261,7 +280,7 @@ function mountThemePanel(container) {
           <button type="button" onclick="resetThemePackage()" class="px-3 py-2 rounded-xl bg-slate-200 text-slate-700 text-xs font-bold"><i class="fa-solid fa-rotate-left mr-1"></i>Kembali ke Bawaan</button>
           <button type="button" onclick="downloadThemeTemplate()" class="px-3 py-2 rounded-xl bg-white text-slate-700 border border-slate-200 text-xs font-bold"><i class="fa-solid fa-download mr-1"></i>Unduh Contoh .mbtheme</button>
         </div>
-        <div id="mbtheme-status" class="min-h-5 text-xs text-slate-500">Format v1 mendukung warna, radius, gaya, font, ikon minimal/solid, serta logo/login/sidebar background PNG/JPG/WebP.</div>
+        <div id="mbtheme-status" class="min-h-5 text-xs text-slate-500">Format v1 mendukung warna, radius, gaya (termasuk 3D: timbul/tilt/kaca + animasi login), font, ikon minimal/solid, serta logo/login/sidebar background PNG/JPG/WebP.</div>
       </div>`;
     root.appendChild(panel);
 }

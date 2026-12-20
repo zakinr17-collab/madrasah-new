@@ -119,7 +119,7 @@ function normalizeV2(raw){
             muted:hex(t.muted,'#f1f5f9'),text:hex(t.text,'#0f172a'),
             sidebar:hex(t.sidebar,'#0f172a'),sidebarText:hex(t.sidebarText,'#f8fafc'),
             radius:pick(t.radius,['sharp','small','medium','large'],'large'),
-            style:pick(t.style,['flat','soft','border'],'soft'),
+            style:pick(t.style,['flat','soft','border','timbul','tilt','kaca'],'soft'),
             font:pick(t.font,['jakarta','system','serif','mono'],'jakarta'),
             iconStyle:pick(t.iconStyle,['solid','minimal'],'minimal')
         },
