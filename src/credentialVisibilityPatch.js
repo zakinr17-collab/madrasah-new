@@ -237,7 +237,8 @@
     function exportPassword(student) {
         return visiblePassword('student', student) || '';
     }
-    window.exportStudentsToExcel = function () {
+    window.exportStudentsToExcel = async function () {
+        try { await window.ensureVendor('xlsx'); } catch (_) {}
         if (!window.XLSX) {
             showToast('Library Excel belum siap.', 'error');
             return;

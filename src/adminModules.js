@@ -1952,7 +1952,8 @@ async function deleteSelectedStudentsPage() {
     });
 }
 
-function downloadStudentTemplate() {
+async function downloadStudentTemplate() {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     if (window.XLSX) {
         const wb = window.XLSX.utils.book_new();
         const ws = window.XLSX.utils.aoa_to_sheet([["nis", "name", "classId", "username", "password"], ["1001", "Ahmad", "C1", "siswa1", "Aman#1001"]]);
@@ -1967,6 +1968,7 @@ function downloadStudentTemplate() {
 async function importStudentsExcel(e) {
     const file = e.target.files[0];
     if (!file) return;
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
 
     try {
         const data = await file.arrayBuffer();
@@ -2054,7 +2056,8 @@ function openExportStudentModal() {
     `;
 }
 
-function exportStudentsToExcel() {
+async function exportStudentsToExcel() {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     if (!window.XLSX) {
         showToast('Library Excel belum siap.', 'error');
         return;
@@ -2754,7 +2757,8 @@ function updateRosterMatrixTeacher(day, classId, slotWaktu, jamKe, teacherId) {
 }
 
 // Download Roster Excel Function
-function downloadRosterExcel() {
+async function downloadRosterExcel() {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     const classes = appState.classes || [];
     const subjects = appState.subjects || [];
     const teachers = appState.teachers || [];

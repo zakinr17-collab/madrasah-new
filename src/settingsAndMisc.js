@@ -3926,7 +3926,8 @@ function executePrintAttendance(includePhoto) {
     showToast('Rekapitulasi Word (.doc) berhasil diunduh (Rekap S, I, A)!', 'success');
 }
 
-function executeExportExcelAttendance() {
+async function executeExportExcelAttendance() {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     const targetMonth = document.getElementById('print-att-month')?.value || new Date().toISOString().substring(0, 7);
     const data = getAttendanceRecapData(targetMonth);
 

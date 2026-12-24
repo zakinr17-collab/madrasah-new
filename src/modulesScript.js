@@ -103,7 +103,8 @@ window.getCameraErrorMessage = function(err) {
     return { msg, solution };
 };
 
-function exportToExcel(tableId, filename) {
+async function exportToExcel(tableId, filename) {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     const table = document.getElementById(tableId);
     if (!table) { showToast('Tabel tidak ditemukan untuk di-export.', 'error'); return; }
     if (window.XLSX) {
@@ -115,7 +116,8 @@ function exportToExcel(tableId, filename) {
     }
 }
 
-function exportToPDF(title, headers, rows, filename) {
+async function exportToPDF(title, headers, rows, filename) {
+    try { await window.ensureVendor('jspdf'); } catch (_) {}
     if (!window.jspdf) { showToast('Library PDF belum siap.', 'error'); return; }
     const { jsPDF } = window.jspdf;
     const doc = new jsPDF();

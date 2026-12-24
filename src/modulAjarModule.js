@@ -2115,7 +2115,7 @@ window.handleModulFileInput = async function(files, subjectId) {
         if (fileExt === 'txt') {
             fileContent = await file.text();
             extractedText = fileContent;
-        } else if ((fileExt === 'docx' || fileExt === 'doc') && window.mammoth) {
+        } else if ((fileExt === 'docx' || fileExt === 'doc') && (window.mammoth || await window.ensureVendor('mammoth').catch(() => null))) {
             try {
                 const arrayBuffer = await file.arrayBuffer();
                 const textRes = await window.mammoth.extractRawText({ arrayBuffer: arrayBuffer });
@@ -2894,7 +2894,7 @@ async function parseSingleFileForImport(file) {
     if (fileExt === 'txt') {
         extractedText = await file.text();
         htmlResult = '<div class="space-y-3">' + extractedText.split(/\n\n+/).map(p => `<p class="leading-relaxed">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`).join('') + '</div>';
-    } else if ((fileExt === 'docx' || fileExt === 'doc') && window.mammoth) {
+    } else if ((fileExt === 'docx' || fileExt === 'doc') && (window.mammoth || await window.ensureVendor('mammoth').catch(() => null))) {
         try {
             const arrayBuffer = await file.arrayBuffer();
 
@@ -5429,6 +5429,7 @@ function escapeHtml(text) {
 
     // Check if the string contains LaTeX math delimiters
     if (escaped.includes('$') || escaped.includes('\\(') || escaped.includes('\\[') || escaped.includes('\\\\(') || escaped.includes('\\\\[')) {
+        if (typeof window.katex === 'undefined' && window.ensureVendor) window.ensureVendor('katex').catch(() => {});
         if (typeof window.katex !== 'undefined') {
             try {
                 // Pre-render LaTeX into safe HTML structures

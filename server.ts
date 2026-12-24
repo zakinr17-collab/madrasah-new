@@ -28060,6 +28060,11 @@ async function startServer() {
           res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           res.setHeader('Pragma', 'no-cache');
           res.setHeader('Expires', '0');
+        } else if (/[\\/]assets[\\/][^\\/]+-[A-Za-z0-9_-]{8,}\.(?:js|css|woff2?|png|jpe?g|svg|webp)$/.test(filePath)) {
+          // VENDOR_LAZY_V1: aset ber-hash Vite aman di-cache selamanya.
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (/[\\/]vendor[\\/]/.test(filePath)) {
+          res.setHeader('Cache-Control', 'public, max-age=2592000');
         }
       }
     }));

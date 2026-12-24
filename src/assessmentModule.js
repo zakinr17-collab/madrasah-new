@@ -7239,7 +7239,8 @@ function removeStudentFromRoom(roomId, studentId) {
     renderRoomCandidateList(roomId);
 }
 
-function downloadRoomTemplate() {
+async function downloadRoomTemplate() {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     if (typeof XLSX === 'undefined') {
         showToast('Library XLSX belum dimuat.', 'error');
         return;
@@ -7256,7 +7257,8 @@ function downloadRoomTemplate() {
     showToast('Template Excel (.xlsx) berhasil diunduh!', 'success');
 }
 
-function handleRoomExcelImport(e, roomId) {
+async function handleRoomExcelImport(e, roomId) {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     const file = e.target.files[0];
     if (!file) return;
 
@@ -11393,6 +11395,7 @@ window.cetakKartuUjian = cetakKartuUjian;
 
 
 async function exportNilaiExcelEvaluasi() {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     const classId = appState.evaluasiSelectedClassId;
     const examId = appState.evaluasiSelectedExamId;
     const cls = (appState.classes || []).find(c => String(c.id) === String(classId));
@@ -12525,6 +12528,7 @@ function assessmentSplitQuestionTextForPdf(text) {
 }
 
 async function downloadStudentExamPDF(examId) {
+    try { await window.ensureVendor('jspdf'); } catch (_) {}
     if (!window.jspdf) {
         showToast('Library PDF belum siap.', 'error');
         return;
