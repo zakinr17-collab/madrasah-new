@@ -1,3 +1,4 @@
+import './vendorLazy.js';
 import './securityConsoleGuard.js';
 import './realtimeExamSnapshotGuard.js';
 

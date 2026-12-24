@@ -3547,7 +3547,8 @@ window.cetakNilaiLkpdEvaluasi = function(classId, lkpdId) {
     printWindow.document.close();
 };
 
-window.exportNilaiExcelLkpdEvaluasi = function(classId, lkpdId) {
+window.exportNilaiExcelLkpdEvaluasi = async function(classId, lkpdId) {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     const lkpds = initLkpdState();
     const lkpd = lkpds.find(l => l.id === lkpdId);
     const cls = window.appState.classes.find(c => String(c.id) === String(classId));

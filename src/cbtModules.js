@@ -2593,7 +2593,8 @@ function openGradeImportExcelModal() {
     `;
 }
 
-function gradeImportExcelFileChosen(input) {
+async function gradeImportExcelFileChosen(input) {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     const file = input && input.files && input.files[0];
     if (!file) return;
     if (typeof XLSX === 'undefined') {
@@ -3320,7 +3321,8 @@ function printGradesMatrix() {
     showToast('Rekap nilai berhasil dicetak ke Word (.doc)!', 'success');
 }
 
-function exportGradesMatrixExcel() {
+async function exportGradesMatrixExcel() {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     saveCurrentDOMGradesToState();
     const classId = appState.activeGradeClassId;
     const rawSubjectName = appState.activeGradeSubject || 'ALL';
@@ -4744,7 +4746,8 @@ function qbRenderLatexPreviewHtml(sourceText) {
 }
 
 function qbRenderLatexSlots(rootEl) {
-    if (!rootEl || typeof window.katex === 'undefined') return;
+    if (!rootEl) return;
+    if (typeof window.katex === 'undefined') { if (rootEl.querySelector('.qb-latex-slot') && window.ensureVendor) window.ensureVendor('katex').then(() => qbRenderLatexSlots(rootEl)).catch(() => {}); return; }
     rootEl.querySelectorAll('.qb-latex-slot:not([data-done])').forEach(el => {
         try {
             const tex = JSON.parse(el.getAttribute('data-qbtex') || '""');
@@ -7222,7 +7225,8 @@ function downloadQuestionImportTemplateWord() {
     showToast('Template Extraordinary CBT Word Matematika berhasil diunduh!', 'success');
 }
 
-function downloadQuestionImportTemplateExcel() {
+async function downloadQuestionImportTemplateExcel() {
+    try { await window.ensureVendor('xlsx'); } catch (_) {}
     if (!window.XLSX) {
         showToast('Library SheetJS belum siap.', 'error');
         return;
@@ -7339,9 +7343,17 @@ function cleanAndFormatMathCellContent(cell, autoMath = true) {
     return formattedText.trim();
 }
 
-function handleQuestionImportFile(e, code) {
+async function handleQuestionImportFile(e, code) {
     const file = e.target.files[0];
     if (!file) return;
+    // VENDOR_LAZY_V1: muat library sesuai jenis file sebelum dibaca.
+    try {
+        const __fn = file.name.toLowerCase();
+        if (/\.(xlsx|xls|csv)$/.test(__fn)) await window.ensureVendor('xlsx');
+        else if (__fn.endsWith('.zip')) await window.ensureVendor('jszip');
+        else if (__fn.endsWith('.pdf')) await window.ensureVendor('pdfjs');
+        else if (/\.docx?$/.test(__fn)) await window.ensureVendor('mammoth');
+    } catch (_) {}
 
     const fileName = file.name.toLowerCase();
     // IMPORT_MATH_TOGGLE_V1 — checkbox rumus di modal Import Soal.
@@ -8262,6 +8274,7 @@ function erComputeRow(row) {
 }
 
 function openERaportModal() {
+    if (!window.XLSX && window.ensureVendor) { window.ensureVendor('xlsx').then(() => openERaportModal()).catch(() => showToast('Library Excel gagal dimuat.', 'error')); return; }
     if (!window.XLSX) { showToast('Library Excel belum dimuat.', 'error'); return; }
     const modal = document.getElementById('modal-container');
     if (!modal) return;

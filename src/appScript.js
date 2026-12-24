@@ -3805,6 +3805,14 @@ Object.assign(window, {
 function renderMathInElementSafely(element) {
     if (!element) return;
     try {
+        if (typeof window.renderMathInElement !== 'function') {
+            // VENDOR_LAZY_V1: KaTeX hanya dimuat bila isi mengandung rumus.
+            const txt = element.textContent || '';
+            if (/\$|\\\(|\\\[/.test(txt) && window.ensureVendor) {
+                window.ensureVendor('katex').then(() => renderMathInElementSafely(element)).catch(() => {});
+            }
+            return;
+        }
         if (typeof window.renderMathInElement === 'function') {
             window.renderMathInElement(element, {
                 delimiters: [
