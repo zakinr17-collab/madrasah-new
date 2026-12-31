@@ -1430,6 +1430,24 @@ window.applyLogoShape = function(element, shape) {
     }
 };
 
+// LOGO_CONTRAST_V1: ikon logo tidak boleh tenggelam di latarnya
+// (kasus audit: ikon #ffffff di atas latar #ffffff, preview kosong).
+function logoContrastColor(bg, color) {
+    const lum = (hex) => {
+        const m = String(hex || '').trim().match(/^#([0-9a-f]{6})$/i);
+        if (!m) return null;
+        const n = parseInt(m[1], 16);
+        const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+        return 0.2126 * f((n >> 16) & 255) + 0.7152 * f((n >> 8) & 255) + 0.0722 * f(n & 255);
+    };
+    const lb = lum(bg), lc = lum(color);
+    if (lb === null || lc === null) return color;
+    const ratio = (Math.max(lb, lc) + 0.05) / (Math.min(lb, lc) + 0.05);
+    if (ratio >= 2.5) return color;
+    return lb > 0.35 ? '#0b3d2e' : '#ffffff';
+}
+window.logoContrastColor = logoContrastColor;
+
 function updateSchoolLogoUI() {
     const container = document.getElementById('nav-school-logo-container');
     if (!container) return;
@@ -1450,7 +1468,7 @@ function updateSchoolLogoUI() {
     }
     
     // Apply icon/text color
-    const color = appState.settings.schoolLogoColor || '#ffffff';
+    const color = logoContrastColor(bg, appState.settings.schoolLogoColor || '#ffffff');
     container.style.color = color;
     
     const logo = String((appState.settings && appState.settings.schoolLogo) || 'fa-moon');

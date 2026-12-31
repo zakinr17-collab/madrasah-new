@@ -6927,6 +6927,23 @@ async function confirmCbtCompletionOnServer(studentId, examId) {
 
 async function submitExamFinal() {
     if (!activeExamSession || window._cbtFinalizing) return;
+    // CBT_SUBMIT_QUEUE_WARN_V1: peringatkan bila masih ada jawaban yang
+    // belum terkonfirmasi server (antrean offline). Jawaban tetap ikut
+    // terkirim di payload finish bila siswa memilih lanjut.
+    if (!window._cbtSubmitQueueWarned && !isCbtSessionFrozen(activeExamSession)) {
+        const __owner = getCurrentCbtQueueOwner();
+        const __pending = __owner ? getPendingOfflineQueue().filter(item =>
+            pendingOfflineAnswerMatches(item, __owner.studentId, activeExamSession.exam?.id, null, __owner.tenantId)).length : 0;
+        if (__pending > 0) {
+            const __msg = `Masih ada ${__pending} jawaban yang belum terkonfirmasi server (tersimpan di HP ini). Tetap kirim ujian sekarang? Jawaban itu ikut dikirim bersama hasil akhir.`;
+            window._cbtSubmitQueueWarned = true;
+            if (typeof window.showConfirmModal === 'function') {
+                window.showConfirmModal(__msg, () => submitExamFinal());
+                return;
+            }
+            if (!window.confirm(__msg)) { window._cbtSubmitQueueWarned = false; return; }
+        }
+    }
     if (!isCbtSessionFrozen(activeExamSession)) {
         const minimumInfo = getCbtMinimumWorkTimeInfo(activeExamSession);
         if (!minimumInfo.met) {
