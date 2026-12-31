@@ -347,7 +347,7 @@ function getRetryAfterMs(response) {
     return 0;
 }
 
-function scheduleNextExamHeartbeat(failed = false, retryAfterMs = 0) {
+function scheduleNextExamHeartbeat(failed = false, retryAfterMs = 0, serverIntervalMs = 0) {
     const jitterMs = Math.floor(Math.random() * 3000);
     if (failed) {
         examHeartbeatBackoffMs = examHeartbeatBackoffMs
@@ -357,7 +357,11 @@ function scheduleNextExamHeartbeat(failed = false, retryAfterMs = 0) {
         return;
     }
     examHeartbeatBackoffMs = 0;
-    examHeartbeatNextAt = Date.now() + EXAM_HEARTBEAT_BASE_MS + jitterMs;
+    // CBT_PERF_4BE_V1: interval adaptif dari server (beban tinggi = lebih jarang).
+    const baseMs = serverIntervalMs >= 5000 && serverIntervalMs <= 60000
+        ? serverIntervalMs
+        : EXAM_HEARTBEAT_BASE_MS;
+    examHeartbeatNextAt = Date.now() + baseMs + jitterMs;
 }
 
 // CBT_LOGOUT_RUNTIME_ISOLATION_V2: logout must never delete durable recovery data,
@@ -5761,7 +5765,7 @@ async function startStudentExam(examId) {
                             scheduleNextExamHeartbeat(true, (res.status === 429 || res.status === 503) ? getRetryAfterMs(res) : 0);
                             return null;
                         }
-                        scheduleNextExamHeartbeat(false);
+                        scheduleNextExamHeartbeat(false, 0, Number(data.nextHeartbeatMs) || 0);
                         return data;
                     })
                     .then(data => {
@@ -6719,6 +6723,9 @@ window.updateCbtSyncBadge = function(status) {
 };
 
 window.flushPendingOfflineAnswers = async function() {
+    // CBT_PERF_4BE_V1 (poin 4e): server meminta jeda lewat Retry-After;
+    // jangan mengetuk lagi sebelum jeda itu lewat (jawaban tetap di antrean lokal).
+    if (window._answerRetryNotBefore && Date.now() < window._answerRetryNotBefore) return;
     const queue = getPendingOfflineQueue();
     if (!queue || queue.length === 0) {
         window._pendingOfflineAnswers = [];
@@ -6758,6 +6765,12 @@ window.flushPendingOfflineAnswers = async function() {
                 // jawaban attempt ini dan keluarkan siswa dari tab soal.
                 handleCbtSessionReset();
                 continue;
+            }
+            if (res.status === 429 || res.status === 503) {
+                const retryAfterMs = getRetryAfterMs(res);
+                if (retryAfterMs > 0) {
+                    window._answerRetryNotBefore = Date.now() + retryAfterMs + Math.floor(Math.random() * 1000);
+                }
             }
             if (!res.ok || !data.success) throw new Error(data.message || 'Sync failed');
 
@@ -6851,6 +6864,12 @@ function saveExamAnswer(qId, val) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         }).then(async r => {
+            if (r.status === 429 || r.status === 503) {
+                const retryAfterMs = getRetryAfterMs(r);
+                if (retryAfterMs > 0) {
+                    window._answerRetryNotBefore = Date.now() + retryAfterMs + Math.floor(Math.random() * 1000);
+                }
+            }
             const res = await r.json().catch(() => ({ success: false }));
             if (res && res.code === 'SESSION_TAKEN_OVER') {
                 removePendingOfflineAnswer(payload);

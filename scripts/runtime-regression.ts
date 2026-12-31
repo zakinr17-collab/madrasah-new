@@ -415,7 +415,9 @@ await test('CBT: asynchronous API failure responds with retryable 503 or safe 50
     '/api/exam/attempt/answer',
     '/api/exam/attempt/finish',
   ]) {
-    assert.ok(serverSource.includes('app.post("' + endpoint + '", cbtAsyncEndpoint(async'),
+    assert.ok(
+      serverSource.includes('app.post("' + endpoint + '", cbtAsyncEndpoint(async') ||
+      serverSource.includes('app.post("' + endpoint + '", cbtBackpressure, cbtAsyncEndpoint(async'),
       'missing async failure boundary at ' + endpoint);
   }
 
@@ -1032,7 +1034,8 @@ await test('Temporary student credentials are hidden from teachers and purged on
   assert.ok(adminModulesSource.includes('Tidak ditampilkan'));
   assert.ok(appSource.includes("sessionStorage.removeItem('cbt_print_credentials')"));
 });
-
+
+
 
 await test('Backup/restore: online backups embed only safe raster images and offline restore is legacy tolerant', () => {
   assert.ok(settingsSource.includes('BACKUP_SAFE_RASTER_V1'));

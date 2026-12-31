@@ -1,3 +1,7 @@
+// CBT_PERF_4BE_V1: threadpool libuv dipakai scrypt async + fs journal.
+// Naikkan dari default 4 sebelum ada pekerjaan async pertama; konkurensi
+// scrypt tetap dibatasi gate sejumlah inti CPU (lihat src/perfGate.ts).
+if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
 import "dotenv/config";
 
 process.on("uncaughtException", (err) => {
@@ -16,6 +20,8 @@ import os from "os";
 import crypto from "crypto";
 import { AsyncLocalStorage } from "async_hooks";
 import { KeyedSerialQueue } from "./src/keyedSerialQueue.js";
+import { DeltaJournal } from "./src/deltaJournal.ts";
+import { ConcurrencyGate, GateBusyError, InflightLimiter, adaptiveHeartbeatMs } from "./src/perfGate.ts";
 import { resolveSqlConnection, SqlConfigurationError } from "./src/db/connectionConfig.ts";
 import { encryptGoogleDriveOAuthToken, decryptGoogleDriveOAuthToken } from "./src/googleDriveOAuthStore.ts";
 import selfsigned from "selfsigned";
@@ -2185,6 +2191,14 @@ async function determineAndInitPool() {
 dbInitPromise = determineAndInitPool();
 
 const LOCAL_STORE_FILE = path.join(process.cwd(), "local_store.json");
+// CBT_DELTA_JOURNAL_V1 (poin 4b): journal delta jawaban/sesi offline.
+const deltaJournal = new DeltaJournal({
+  filePath: path.join(process.cwd(), "local_store.journal"),
+  encrypt: encryptLocalStore,
+  decrypt: decryptLocalStore,
+  windowMs: Number(process.env.CBT_JOURNAL_WINDOW_MS || 250),
+});
+let deltaJournalReplayed = false;
 
 let localStoreCache: any = null;
 let lastDbFetchTime = 0;
@@ -2250,7 +2264,7 @@ function autoRestoreFromBackup() {
   return false;
 }
 
-function readLocalStore() {
+function readLocalStoreRaw() {
   if (isOnlineMode) {
     if (!localStoreCache) localStoreCache = {};
     return localStoreCache;
@@ -2349,6 +2363,20 @@ function readLocalStore() {
   return localStoreCache;
 }
 
+function readLocalStore() {
+  const store = readLocalStoreRaw();
+  if (!isOnlineMode && !deltaJournalReplayed && store && typeof store === 'object') {
+    deltaJournalReplayed = true;
+    try {
+      const applied = deltaJournal.replayInto(store);
+      if (applied > 0) console.log(`[DeltaJournal] Replay ${applied} delta dari local_store.journal ke store.`);
+    } catch (e: any) {
+      console.error('[DeltaJournal] Replay gagal:', e?.message || e);
+    }
+  }
+  return store;
+}
+
 let writeTimeout: NodeJS.Timeout | null = null;
 let lastWriteTime = 0;
 const DISK_WRITE_THROTTLE_INTERVAL = 3000; // 3 seconds throttle for local_store.json
@@ -2361,10 +2389,31 @@ function sanitizeStoreForDisk(store: any) {
   return safeStore;
 }
 
-function executeWrite() {
+let writeInFlight: Promise<void> | null = null;
+let writeDirtyAgain = false;
+
+function executeWrite(): Promise<void> {
+  // CBT_PERF_4BE_V1: penulisan penuh tidak boleh tumpang tindih. Versi lama
+  // bisa menjalankan dua executeWrite bersamaan ke file temp yang sama
+  // (writeTimeout sudah null selama tulis async berjalan).
+  if (writeInFlight) {
+    writeDirtyAgain = true;
+    return writeInFlight;
+  }
   lastWriteTime = Date.now();
   const store = localStoreCache;
-  if (!store) return;
+  if (!store) return Promise.resolve();
+  writeInFlight = executeWriteOnce(store).finally(() => {
+    writeInFlight = null;
+    if (writeDirtyAgain) {
+      writeDirtyAgain = false;
+      void executeWrite();
+    }
+  });
+  return writeInFlight;
+}
+
+async function executeWriteOnce(store: any): Promise<void> {
 
   const cacheDir = path.join(process.cwd(), "node_modules", ".cache");
   if (!fs.existsSync(cacheDir)) {
@@ -2382,47 +2431,31 @@ function executeWrite() {
   try {
     const dataString = JSON.stringify(sanitizeStoreForDisk(store), null, 2);
     const encryptedData = encryptLocalStore(dataString);
-    
     // OFFLINE_DELTA_PERSIST_V1: tulis temp + fsync sebelum rename atomik,
     // lalu fsync direktori sesudah rename, supaya jawaban ujian benar-benar
     // sampai ke disk walau proses mati mendadak (kill -9 / listrik padam).
-    fs.open(tempFile, "w", (openErr, fd) => {
-      if (openErr) {
-        console.error("[Disk-Write] Error opening temp local store:", openErr);
-        return;
+    const handle = await fs.promises.open(tempFile, "w");
+    try {
+      await handle.writeFile(encryptedData, "utf-8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fs.promises.rename(tempFile, LOCAL_STORE_FILE);
+    try {
+      const dirHandle = await fs.promises.open(path.dirname(LOCAL_STORE_FILE), "r");
+      try { await dirHandle.sync(); } finally { await dirHandle.close(); }
+    } catch (_) {}
+    if (hasData) {
+      try {
+        await fs.promises.writeFile(backupFile, encryptedData, "utf-8");
+      } catch (backupErr: any) {
+        console.error("[Disk-Write] Failed to save backup copy:", backupErr.message);
       }
-      fs.write(fd, encryptedData, (writeErr) => {
-        if (writeErr) {
-          console.error("[Disk-Write] Error writing temp local store:", writeErr);
-          fs.close(fd, () => {});
-          return;
-        }
-        fs.fsync(fd, (fsyncErr) => {
-          if (fsyncErr) console.error("[Disk-Write] fsync temp local store gagal:", fsyncErr.message);
-          fs.close(fd, () => {
-            fs.rename(tempFile, LOCAL_STORE_FILE, (renameErr) => {
-              if (renameErr) {
-                console.error("[Disk-Write] Error renaming temp to active local store:", renameErr);
-                return;
-              }
-              fs.open(path.dirname(LOCAL_STORE_FILE), "r", (dirErr, dirFd) => {
-                if (dirErr) return;
-                fs.fsync(dirFd, () => fs.close(dirFd, () => {}));
-              });
-              if (hasData) {
-                fs.writeFile(backupFile, encryptedData, "utf-8", (backupErr) => {
-                  if (backupErr) {
-                    console.error("[Disk-Write] Failed to save backup copy:", backupErr.message);
-                  }
-                });
-              }
-            });
-          });
-        });
-      });
-    });
+    }
   } catch (e) {
-    console.error("[Disk-Write] Error stringifying store in background:", e);
+    console.error("[Disk-Write] Error writing local store in background:", e);
+    throw e;
   }
 }
 
@@ -2438,13 +2471,48 @@ function writeLocalStore(store: any) {
   const timeSinceLastWrite = now - lastWriteTime;
 
   if (timeSinceLastWrite >= DISK_WRITE_THROTTLE_INTERVAL) {
-    executeWrite();
+    void executeWrite().catch(() => undefined);
   } else {
     const delay = DISK_WRITE_THROTTLE_INTERVAL - timeSinceLastWrite;
     writeTimeout = setTimeout(() => {
       writeTimeout = null;
-      executeWrite();
+      void executeWrite().catch(() => undefined);
     }, delay);
+  }
+}
+
+// CBT_DELTA_JOURNAL_V1: checkpoint = tulis penuh local_store + kosongkan
+// journal. Dipicu bila journal melewati ambang ukuran atau berkala, supaya
+// penulisan penuh yang mahal tidak lagi terjadi tiap 3 detik saat ujian.
+const JOURNAL_CHECKPOINT_BYTES = Number(process.env.CBT_JOURNAL_CHECKPOINT_BYTES || 8 * 1024 * 1024);
+const JOURNAL_CHECKPOINT_INTERVAL_MS = Number(process.env.CBT_JOURNAL_CHECKPOINT_MS || 60000);
+let journalCheckpointTimer: NodeJS.Timeout | null = null;
+let journalCheckpointRunning = false;
+function scheduleJournalCheckpoint() {
+  if (isOnlineMode || journalCheckpointRunning) return;
+  const due = deltaJournal.pendingBytes >= JOURNAL_CHECKPOINT_BYTES;
+  if (!due && journalCheckpointTimer) return;
+  const run = () => {
+    journalCheckpointTimer = null;
+    if (journalCheckpointRunning || deltaJournal.pendingBytes === 0) return;
+    journalCheckpointRunning = true;
+    deltaJournal.checkpoint(async () => {
+      // Snapshot diambil di dalam antrean journal; delta yang datang selama
+      // checkpoint antre sesudahnya dan tetap tertulis ke journal baru.
+      if (writeTimeout) { clearTimeout(writeTimeout); writeTimeout = null; }
+      await executeWrite();
+    }).catch((e: any) => {
+      console.error('[DeltaJournal] Checkpoint gagal:', e?.message || e);
+    }).finally(() => {
+      journalCheckpointRunning = false;
+      if (deltaJournal.pendingBytes > 0) scheduleJournalCheckpoint();
+    });
+  };
+  if (due) {
+    run();
+  } else {
+    journalCheckpointTimer = setTimeout(run, JOURNAL_CHECKPOINT_INTERVAL_MS);
+    if (typeof journalCheckpointTimer.unref === 'function') journalCheckpointTimer.unref();
   }
 }
 
@@ -2456,6 +2524,12 @@ function flushAllPendingWrites() {
     writeTimeout = null;
   }
   executeWriteSync();
+  // Snapshot penuh sudah mencakup semua delta journal; kosongkan journal
+  // supaya boot berikutnya tidak me-replay delta lama di atas data baru.
+  try {
+    const fd = fs.openSync(path.join(process.cwd(), "local_store.journal"), "w");
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } catch (_) {}
 }
 
 function executeWriteSync() {
@@ -3512,6 +3586,14 @@ function cbtAsyncEndpoint(
         return;
       }
       const reason = String((error as any)?.message || error || '');
+      if ((error as any)?.code === 'LOGIN_BUSY') {
+        res.setHeader('Retry-After', '2');
+        return res.status(503).json({
+          success: false,
+          code: 'LOGIN_BUSY',
+          message: 'Server sedang memproses banyak login. Coba lagi beberapa detik.'
+        });
+      }
       const temporaryDbFailure = /ONLINE_DATABASE_UNAVAILABLE|DB Timeout|connection terminated|ECONNRESET|ETIMEDOUT|too many clients|remaining connection slots|53300|57P01/i.test(reason)
         || (isOnlineMode && (!pool || isDbQuotaExceeded));
       if (temporaryDbFailure) res.setHeader('Retry-After', '2');
@@ -3524,6 +3606,32 @@ function cbtAsyncEndpoint(
       });
     });
   };
+}
+
+// CBT_PERF_4BE_V1 (poin 4e): plafon request CBT in-flight. Di atas plafon,
+// jawab 503 + Retry-After (klien mempertahankan jawaban lokal & mencoba lagi
+// sesudah jeda itu), bukan membiarkan antrean tak terbatas berakhir 500/putus.
+const cbtInflightLimiter = new InflightLimiter(
+  Number(process.env.CBT_MAX_INFLIGHT || 6000),
+);
+function cbtBackpressure(req: any, res: any, next: any) {
+  if (!cbtInflightLimiter.tryEnter()) {
+    res.setHeader('Retry-After', '2');
+    return res.status(503).json({
+      success: false,
+      code: 'CBT_BUSY',
+      message: 'Server ujian sedang sibuk. Jawaban di perangkat tetap dipertahankan; coba lagi beberapa detik.'
+    });
+  }
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    cbtInflightLimiter.leave();
+  };
+  res.on('finish', release);
+  res.on('close', release);
+  return next();
 }
 
 const app = express();
@@ -6153,6 +6261,14 @@ function verifyPassword(plainText: string, hashedPassword: string): boolean {
   return pStr === hStr;
 }
 
+// CBT_PERF_4BE_V1 (poin 4d): verifikasi scrypt dibatasi gate sejumlah inti
+// CPU; antrean penuh -> GateBusyError -> endpoint login menjawab 503 +
+// Retry-After. Parameter hash tidak diubah sama sekali.
+const scryptGate = new ConcurrencyGate(
+  Number(process.env.CBT_SCRYPT_CONCURRENCY || Math.max(2, os.cpus().length)),
+  Number(process.env.CBT_SCRYPT_QUEUE || 3000),
+);
+
 async function verifyPasswordAsync(plainText: string, hashedPassword: string): Promise<boolean> {
   if (!plainText || !hashedPassword) return false;
   const pStr = String(plainText).trim();
@@ -6168,13 +6284,14 @@ async function verifyPasswordAsync(plainText: string, hashedPassword: string): P
   if (!Number.isFinite(N) || !Number.isFinite(r) || !Number.isFinite(p) || !salt || !expectedHash) return false;
   let derivedKey: Buffer;
   try {
-    derivedKey = await new Promise<Buffer>((resolve, reject) => {
+    derivedKey = await scryptGate.run(() => new Promise<Buffer>((resolve, reject) => {
       crypto.scrypt(pStr, salt, 64, { N, r, p }, (err, key) => {
         if (err) reject(err);
         else resolve(key as Buffer);
       });
-    });
-  } catch {
+    }));
+  } catch (err) {
+    if (err instanceof GateBusyError) throw err;
     return false;
   }
   const expectedBuffer = Buffer.from(expectedHash, "hex");
@@ -8301,11 +8418,14 @@ app.post("/api/login", cbtAsyncEndpoint(async (req, res) => {
   }
 
   // 2. Check Registered Madrasah Admin
-  const foundMadrasah = madrasahs.find(m => 
+  const madrasahCandidate = madrasahs.find(m =>
     (!requestedTenant || String(m.id) === String(requestedTenant.id) || String(m.slug).toLowerCase() === String(requestedTenant.slug || '').toLowerCase()) &&
-    (String(m.adminUser || '').toLowerCase() === uLower || String(m.slug || '').toLowerCase() === uLower) &&
-    verifyPassword(p, String(m.adminPass))
+    (String(m.adminUser || '').toLowerCase() === uLower || String(m.slug || '').toLowerCase() === uLower)
   );
+  const foundMadrasah = madrasahCandidate &&
+    await verifyPasswordAsync(p, String(madrasahCandidate.adminPass))
+      ? madrasahCandidate
+      : null;
   if (foundMadrasah) {
     if (isOfflineMode && !isOfflineLicenseActive()) return res.status(403).json({ success: false, code: 'OFFLINE_LICENSE_REQUIRED', message: 'Aktivasi lisensi madrasah offline diperlukan sebelum Admin dapat login.' });
     if (isOnlineMode && foundMadrasah.isActive === false) {
@@ -8348,7 +8468,7 @@ app.post("/api/login", cbtAsyncEndpoint(async (req, res) => {
       uLower === "administrator" ||
       uLower === adminUserVal
     ) &&
-    verifyPassword(p, adminPassVal)
+    await verifyPasswordAsync(p, adminPassVal)
   ) {
     const defaultM =
       madrasahs.find(m => m.id === "default" || m.slug === "default") ||
@@ -8387,7 +8507,11 @@ app.post("/api/login", cbtAsyncEndpoint(async (req, res) => {
   }
 
   // 4. Check Teachers
-  const teacher = teachers.find(t => loginTenantMatches(t) && (String(t.username || '').toLowerCase() === uLower || String(t.nip || '').toLowerCase() === uLower) && verifyPassword(p, String(t.password)));
+  const teacherCandidate = teachers.find(t => loginTenantMatches(t) && (String(t.username || '').toLowerCase() === uLower || String(t.nip || '').toLowerCase() === uLower));
+  const teacher = teacherCandidate &&
+    await verifyPasswordAsync(p, String(teacherCandidate.password))
+      ? teacherCandidate
+      : null;
   if (teacher) {
     const teacherUser = {
       id: teacher.id,
@@ -14869,7 +14993,7 @@ function getLearningCompletionGateForSchedule(req: any, scheduleId: string, stud
 }
 
 // Phase 2 Endpoint: Server-Authoritative Exam Attempt Start (POST /api/exam/attempt/start)
-app.post("/api/exam/attempt/start", cbtAsyncEndpoint(async (req, res) => {
+app.post("/api/exam/attempt/start", cbtBackpressure, cbtAsyncEndpoint(async (req, res) => {
   const authUser = getAuthUser(req);
   if (!authUser) return res.status(401).json({ success: false, message: "Akses ditolak: Silakan login terlebih dahulu." });
   const sId = resolveStudentId(req, authUser);
@@ -15963,7 +16087,7 @@ app.post("/api/exam/attempt/start-questions", cbtAsyncEndpoint(async (req, res) 
 }));
 
 // Phase 2 Endpoint: Instant Micro-Answer Sync (POST /api/exam/attempt/answer)
-app.post("/api/exam/attempt/answer", cbtAsyncEndpoint(async (req, res) => {
+app.post("/api/exam/attempt/answer", cbtBackpressure, cbtAsyncEndpoint(async (req, res) => {
   const authUser = getAuthUser(req);
   if (!authUser) return res.status(401).json({ success: false, message: "Akses ditolak: Silakan login terlebih dahulu." });
   const sId = resolveStudentId(req, authUser);
@@ -16167,8 +16291,26 @@ function cbtSessionTakenOver(session: any, deviceSessionId: unknown): boolean {
   return Boolean(stored && incoming && stored !== incoming);
 }
 
+const presenceBroadcastAt = new Map<string, number>();
+function shouldBroadcastPresence(key: string, now: number): boolean {
+  const hasListener = sseClients.some((client) => {
+    const role = String(client.user?.role || '').toLowerCase();
+    return ['teacher', 'guru', 'admin', 'administrator', 'bos', 'superadmin'].includes(role);
+  });
+  if (!hasListener) return false;
+  const last = presenceBroadcastAt.get(key) || 0;
+  if (now - last < 10000) return false;
+  if (presenceBroadcastAt.size > 10000) {
+    for (const [k, at] of presenceBroadcastAt) {
+      if (now - at >= 10000) presenceBroadcastAt.delete(k);
+    }
+  }
+  presenceBroadcastAt.set(key, now);
+  return true;
+}
+
 // Phase 2 Endpoint: Lightweight Micro-Heartbeat (POST /api/exam/heartbeat)
-app.post("/api/exam/heartbeat", async (req, res) => {
+app.post("/api/exam/heartbeat", cbtBackpressure, async (req, res) => {
   const authUser = getAuthUser(req);
   if (!authUser) {
     return res.status(401).json({ success: false, message: "Akses ditolak: Silakan login terlebih dahulu." });
@@ -16208,13 +16350,18 @@ app.post("/api/exam/heartbeat", async (req, res) => {
     }
   }
 
-  // Poin 11: Real-time Event-driven micro-broadcast for student presence
-  broadcastExamEvent({
-    type: "student_heartbeat",
-    examId: eId,
-    studentId: sId,
-    lastSeenAt: now
-  });
+  // CBT_PERF_4BE_V1 (poin 4c): heartbeat tidak menulis store (sudah begitu),
+  // dan broadcast presence ke guru di-throttle per siswa (maks 1x/10 detik)
+  // serta dilewati bila tidak ada guru/bos yang mendengarkan SSE. lastSeenAt
+  // di memori tetap diperbarui tiap heartbeat untuk monitoring.
+  if (shouldBroadcastPresence(key, now)) {
+    broadcastExamEvent({
+      type: "student_heartbeat",
+      examId: eId,
+      studentId: sId,
+      lastSeenAt: now
+    });
+  }
 
   // Check if student has pending messages or auto-block
   const isBlocked = isAttemptBlocked(req, sId, eId, key);
@@ -16231,7 +16378,9 @@ app.post("/api/exam/heartbeat", async (req, res) => {
     sessionReset: !session && !isForceDone && !completedExams[key],
     remainingTime: session ? session.timeLeft : null,
     messageBroadcast: bMsg,
-    messagePersonal: pMsg
+    messagePersonal: pMsg,
+    // Interval adaptif: beban tinggi -> siswa mengetuk lebih jarang.
+    nextHeartbeatMs: adaptiveHeartbeatMs(cbtInflightLimiter.inFlight)
   });
 });
 
@@ -16366,7 +16515,7 @@ app.get("/api/exams/:examId/violations", requireAuth, requireRole(['teacher', 'g
 });
 
 // Phase 4 Endpoint: Final Submission & Server-Side Auto-Scoring (POST /api/exam/attempt/finish)
-app.post("/api/exam/attempt/finish", cbtAsyncEndpoint(async (req, res) => {
+app.post("/api/exam/attempt/finish", cbtBackpressure, cbtAsyncEndpoint(async (req, res) => {
   const authUser = getAuthUser(req);
   if (!authUser) return res.status(401).json({ success: false, message: "Akses ditolak: Silakan login terlebih dahulu." });
   const sId = resolveStudentId(req, authUser);
@@ -17219,9 +17368,15 @@ async function saveDeltaBatchDb(items: DeltaBatchWrite[]) {
           }
           updatePersistedDeltaSnapshot(item.storeName, item.itemKey, item.value);
         }
-        writeLocalStore(store);
+        // CBT_DELTA_JOURNAL_V1 (poin 4b): ack hanya sesudah delta ter-append
+        // ke journal + fsync (batching 250 ms antar-siswa). Penulisan penuh
+        // local_store menjadi checkpoint berkala, bukan tiap jawaban/3 detik.
+        await deltaJournal.append(Array.from(deduped.values()));
+        scheduleJournalCheckpoint();
       } catch (offlinePersistErr: any) {
-        console.error('[OfflineDelta] Gagal memicu penulisan local_store:', offlinePersistErr?.message || offlinePersistErr);
+        console.error('[OfflineDelta] Gagal menulis journal delta:', offlinePersistErr?.message || offlinePersistErr);
+        // Cadangan: jalur lama tulis penuh ter-throttle.
+        try { writeLocalStore(readLocalStore()); } catch (_) {}
       }
     }
     return;
@@ -17717,6 +17872,13 @@ async function saveDeltaDb(deltaType: string, itemKey: string, value: any) {
     if (!pool || isDbQuotaExceeded) {
       throw new Error(`ONLINE_DATABASE_UNAVAILABLE: cannot persist delta ${deltaType}`);
     }
+  }
+  if (!pool || isDbQuotaExceeded) {
+    // CBT_DELTA_JOURNAL_V1: offline tanpa Postgres, delta tunggal ikut journal.
+    if (!isOnlineMode) {
+      await saveDeltaBatchDb([{ storeName: deltaType, itemKey, value }]);
+    }
+    return;
   }
   if (pool && !isDbQuotaExceeded) {
     const dbKey = `delta::${deltaType}::${itemKey}`;

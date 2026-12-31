@@ -2380,16 +2380,30 @@ async function handleLogin(e) {
         const portalPath = String(window.location.pathname || '');
         const portalSlug = portalPath.startsWith('/m/') ? portalPath.substring(3).split('/')[0] : '';
         const loginTenant = window.__activeTenant || null;
-        const response = await fetch('/api/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                username: u,
-                password: p,
-                madrasahId: loginTenant?.id || '',
-                madrasahSlug: loginTenant?.slug || portalSlug || ''
-            })
-        });
+        // CBT_PERF_4BE_V1 (poin 4e): login 429/503 + Retry-After dicoba lagi
+        // otomatis sesudah jeda yang diminta server (maks 3x), bukan langsung gagal.
+        let response = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+            response = await fetch('/api/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    username: u,
+                    password: p,
+                    madrasahId: loginTenant?.id || '',
+                    madrasahSlug: loginTenant?.slug || portalSlug || ''
+                })
+            });
+            if (response.status !== 429 && response.status !== 503) break;
+            const retryAfterSec = Number(response.headers.get('Retry-After'));
+            const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+                ? Math.min(15000, retryAfterSec * 1000)
+                : 2000;
+            if (attempt < 3) {
+                showToast('Server sedang memproses banyak login, mencoba lagi...', 'warning');
+                await new Promise(resolve => setTimeout(resolve, waitMs + Math.floor(Math.random() * 1000)));
+            }
+        }
 
         const data = await response.json();
         if (!response.ok || !data.success) {
