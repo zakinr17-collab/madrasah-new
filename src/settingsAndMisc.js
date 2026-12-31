@@ -698,7 +698,7 @@ function renderSettingModule(container) {
                             <div class="w-11 h-11 rounded-2xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0"><i class="fa-solid fa-shield-halved text-lg"></i></div>
                             <div class="min-w-0">
                                 <h3 class="font-bold text-sm text-slate-800 group-hover:text-rose-700">🛡️ Keamanan & Live Monitoring</h3>
-                                <p class="text-[11px] text-slate-500 mt-0.5">GPS & selfie absensi, chat, LiveKit SFU, TURN/STUN, spotlight video</p>
+                                <p class="text-[11px] text-slate-500 mt-0.5">GPS & selfie absensi, chat, TURN/STUN, spotlight video</p>
                             </div>
                         </div>
                     </button>
@@ -1187,31 +1187,19 @@ function renderSettingModule(container) {
                         </div>
                     </div>
 
-                    <!-- Konfigurasi LiveKit SFU (WebRTC Server) -->
+                    <!-- SPOTLIGHT_P2P_V1: LiveKit SFU dimatikan permanen di server;
+                         Spotlight Video berjalan WebRTC P2P + snapshot, tanpa
+                         konfigurasi LiveKit. TURN/STUN di bawah tetap dipakai
+                         sebagai jalur cadangan P2P menembus NAT. -->
                     <div class="border-t border-slate-100 pt-6 space-y-4">
                         <h3 class="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-                            <i class="fa-solid fa-server text-emerald-600"></i>
-                            <span>Konfigurasi LiveKit SFU (WebRTC Server)</span>
+                            <i class="fa-solid fa-video text-emerald-600"></i>
+                            <span>Video Monitoring (WebRTC P2P)</span>
                         </h3>
                         <p class="text-[11px] text-slate-500 leading-relaxed">
-                            Aktifkan server streaming WebRTC berbasis SFU (LiveKit) untuk monitoring video ujian CBT yang stabil, hemat bandwidth, andal, dan mampu menembus firewall/NAT. Jika tidak dikonfigurasi, sistem otomatis menggunakan WebRTC P2P default + Live Snapshots.
+                            Spotlight Video berjalan langsung antar perangkat (P2P) + foto snapshot, tanpa server LiveKit. Bila jaringan sulit ditembus, isi TURN/STUN cadangan di bawah ini.
                         </p>
                         <div class="grid grid-cols-1 gap-4">
-                            <div>
-                                <label class="block text-xs font-semibold text-slate-500 mb-1">LiveKit Server URL (wss://...)</label>
-                                <input type="text" id="set-livekit-url" value="${appState.settings.livekitUrl || ''}" class="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-xs sm:text-sm font-semibold" placeholder="Contoh: wss://my-livekit-project.livekit.cloud">
-                            </div>
-                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                <div>
-                                    <label class="block text-xs font-semibold text-slate-500 mb-1">LiveKit API Key</label>
-                                    <input type="text" id="set-livekit-api-key" value="${appState.settings.livekitApiKey || ''}" class="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-xs sm:text-sm font-semibold" placeholder="Contoh: APIxxxxxxxxxxxx">
-                                </div>
-                                <div>
-                                    <label class="block text-xs font-semibold text-slate-500 mb-1">LiveKit API Secret</label>
-                                    <input type="password" id="set-livekit-api-secret" value="${appState.settings.livekitApiSecret || ''}" class="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-xs sm:text-sm font-semibold" placeholder="Masukkan API Secret">
-                                </div>
-                            </div>
-
                             <div class="mt-2 pt-4 border-t border-slate-100">
                                 <h4 class="text-xs font-bold text-slate-700 flex items-center gap-1.5 mb-2">
                                     <i class="fa-solid fa-earth-americas text-emerald-600"></i>
@@ -1254,7 +1242,7 @@ function renderSettingModule(container) {
                 <div class="flex items-center justify-between gap-3 flex-wrap">
                     <div>
                         <h1 class="text-xl sm:text-2xl font-bold text-slate-800">🛡️ Keamanan & Monitoring</h1>
-                        <p class="text-xs text-slate-400 mt-0.5">Absensi GPS & selfie, chat, LiveKit SFU, TURN/STUN, spotlight video</p>
+                        <p class="text-xs text-slate-400 mt-0.5">Absensi GPS & selfie, chat, TURN/STUN, spotlight video</p>
                     </div>
                     <button type="button" onclick="backToSettingsHub()" class="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-xs font-bold cursor-pointer transition"><i class="fa-solid fa-arrow-left mr-1"></i>Kembali</button>
                 </div>
@@ -2133,7 +2121,7 @@ function updateSettingsLogoPreview() {
 
     // Reset classes
     previewContainer.className = "w-16 h-16 flex items-center justify-center text-3xl font-bold shadow-lg overflow-hidden transition-all duration-200";
-    previewContainer.style.color = color;
+    previewContainer.style.color = window.logoContrastColor ? window.logoContrastColor(bg, color) : color;
 
     // Apply shape via applyLogoShape helper
     if (window.applyLogoShape) {
