@@ -13,6 +13,7 @@
     "security:audit": "node scripts/security-audit.cjs",
     "hardening:regression": "node --import tsx scripts/hardening-regression.ts",
     "runtime:regression": "node --import tsx scripts/runtime-regression.ts",
+    "perf:4be-regression": "node --import tsx scripts/perf-4be-regression.ts",
     "runtime:smoke": "node scripts/runtime-smoke.cjs",
     "frontend:handler-audit": "node scripts/check-inline-handler-globals.mjs",
     "font:asset-audit": "node scripts/font-asset-audit.mjs"
